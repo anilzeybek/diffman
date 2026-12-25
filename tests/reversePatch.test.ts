@@ -39,8 +39,17 @@ describe('reverseApplyPatch', () => {
     expect(reverseApplyPatch('a\r\nB\r\n', file.patch)).toBe('a\r\nb\r\n');
   });
 
-  it('ignores a byte order mark that only the patch still has', () => {
+  it('ignores a byte order mark only on line 0 and preserves mid-file BOM characters', () => {
     expect(reverseApplyPatch('a\nB\n', patch('@@ -1,2 +1,2 @@', ' \uFEFFa', '-b', '+B'))).toBe('a\nb\n');
+    expect(
+      reverseApplyPatch('a\n\uFEFFB\n', patch('@@ -1,2 +1,2 @@', ' a', '-\uFEFFb', '+\uFEFFB'))
+    ).toBe('a\n\uFEFFb\n');
+  });
+
+  it('handles single-newline files, truncated hunks, and hunks past EOF', () => {
+    expect(reverseApplyPatch('\n', patch('@@ -1 +1 @@', '-old', '+'))).toBe('old\n');
+    expect(reverseApplyPatch('a\nB\n', patch('@@ -1,3 +1,3 @@', ' a', '-b', '+B'))).toBeNull();
+    expect(reverseApplyPatch('a\n', patch('@@ -5,1 +5,1 @@', '-x', '+y'))).toBeNull();
   });
 
   it('returns null when the head text does not match the patch', () => {

@@ -19,14 +19,50 @@ export interface PrHtmlMetadata {
   headLabel?: string;
 }
 
+const HTML_ENTITY_RE = /&(?:amp|lt|gt|quot|#39|#x27);/g;
+const HTML_ENTITIES: Record<string, string> = {
+  '&amp;': '&',
+  '&lt;': '<',
+  '&gt;': '>',
+  '&quot;': '"',
+  '&#39;': "'",
+  '&#x27;': "'",
+};
+
+const TITLE_RE = /<title[^>]*>([^<]+)<\/title>/i;
+const START_OID_PARAM_RE = /\bstart_commit_oid=([0-9a-f]{40})\b/i;
+const BASE_OID_PARAM_RE = /\bbase_commit_oid=([0-9a-f]{40})\b/i;
+const BASE_OID_JSON_RE = /"(?:start_commit_oid|base_commit_oid|baseCommitOid|baseOid|base_oid)"\s*:\s*"([0-9a-f]{40})"/i;
+const END_OID_PARAM_RE = /\bend_commit_oid=([0-9a-f]{40})\b/i;
+const HEAD_OID_PARAM_RE = /\bhead_commit_oid=([0-9a-f]{40})\b/i;
+const HEAD_OID_JSON_RE = /"(?:end_commit_oid|head_commit_oid|headCommitOid|headOid|head_oid)"\s*:\s*"([0-9a-f]{40})"/i;
+const RANGE_RE = /\b([0-9a-f]{40})\.\.([0-9a-f]{40})\b/i;
+const BASE_REF_TOKEN_RE = /base-ref/gi;
+const HEAD_REF_TOKEN_RE = /head-ref/gi;
+const BASE_REF_STICKY_RE = /class="[^"]*base-ref[^"]*"[^>]*>[\s\S]*?<span[^>]*>([^<]+)<\/span>/iy;
+const HEAD_REF_STICKY_RE = /class="[^"]*head-ref[^"]*"[^>]*>[\s\S]*?<span[^>]*>([^<]+)<\/span>/iy;
+
 function decodeHtmlEntities(input: string): string {
-  return input
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&#x27;/g, "'");
+  if (!input.includes('&')) return input;
+  return input.replace(HTML_ENTITY_RE, (m) => HTML_ENTITIES[m] ?? m);
+}
+
+/**
+ * Use a literal-token regex to locate candidate ref positions and anchor a sticky regex at the
+ * preceding `class="` attribute, avoiding scanning thousands of unrelated `class=` attributes
+ * without capping class list or span distance.
+ */
+function matchRefSpan(html: string, tokenRe: RegExp, stickyRe: RegExp): string | undefined {
+  tokenRe.lastIndex = 0;
+  let tok: RegExpExecArray | null;
+  while ((tok = tokenRe.exec(html)) !== null) {
+    const classStart = html.lastIndexOf('class="', tok.index);
+    if (classStart === -1) continue;
+    stickyRe.lastIndex = classStart;
+    const m = stickyRe.exec(html);
+    if (m) return decodeHtmlEntities(m[1].trim());
+  }
+  return undefined;
 }
 
 /**
@@ -36,7 +72,7 @@ export function extractPrMetadataFromHtml(html: string): PrHtmlMetadata {
   const meta: PrHtmlMetadata = {};
 
   // Title from <title> tag
-  const titleMatch = html.match(/<title[^>]*>([^<]+)<\/title>/i);
+  const titleMatch = TITLE_RE.exec(html);
   if (titleMatch) {
     const rawTitle = decodeHtmlEntities(titleMatch[1].trim());
     // Typical formats:
@@ -51,31 +87,27 @@ export function extractPrMetadataFromHtml(html: string): PrHtmlMetadata {
 
   // 1) Explicit start_commit_oid / base_commit_oid & end_commit_oid (GitHub classic & React PR pages)
   const startMatch =
-    html.match(/\bstart_commit_oid=([0-9a-f]{40})\b/i) ??
-    html.match(/\bbase_commit_oid=([0-9a-f]{40})\b/i) ??
-    html.match(/"(?:start_commit_oid|base_commit_oid|baseCommitOid|baseOid|base_oid)"\s*:\s*"([0-9a-f]{40})"/i);
+    START_OID_PARAM_RE.exec(html) ?? BASE_OID_PARAM_RE.exec(html) ?? BASE_OID_JSON_RE.exec(html);
   const endMatch =
-    html.match(/\bend_commit_oid=([0-9a-f]{40})\b/i) ??
-    html.match(/\bhead_commit_oid=([0-9a-f]{40})\b/i) ??
-    html.match(/"(?:end_commit_oid|head_commit_oid|headCommitOid|headOid|head_oid)"\s*:\s*"([0-9a-f]{40})"/i);
+    END_OID_PARAM_RE.exec(html) ?? HEAD_OID_PARAM_RE.exec(html) ?? HEAD_OID_JSON_RE.exec(html);
 
   if (startMatch) meta.baseSha = startMatch[1];
   if (endMatch) meta.headSha = endMatch[1];
 
   // 2) Fallback: explicit 40-char commit range `<base>..<head>` in PR diff links
   if (!meta.baseSha || !meta.headSha) {
-    const rangeMatch = html.match(/\b([0-9a-f]{40})\.\.([0-9a-f]{40})\b/i);
+    const rangeMatch = RANGE_RE.exec(html);
     if (rangeMatch) {
       meta.baseSha ??= rangeMatch[1];
       meta.headSha ??= rangeMatch[2];
     }
   }
 
-  // Optional branch labels
-  const baseRefMatch = html.match(/class="[^"]*base-ref[^"]*"[^>]*>[\s\S]*?<span[^>]*>([^<]+)<\/span>/i);
-  const headRefMatch = html.match(/class="[^"]*head-ref[^"]*"[^>]*>[\s\S]*?<span[^>]*>([^<]+)<\/span>/i);
-  if (baseRefMatch) meta.baseLabel = decodeHtmlEntities(baseRefMatch[1].trim());
-  if (headRefMatch) meta.headLabel = decodeHtmlEntities(headRefMatch[1].trim());
+  // Optional branch labels (fast-skip on React PR pages that omit classic .base-ref/.head-ref markup)
+  const baseLabel = matchRefSpan(html, BASE_REF_TOKEN_RE, BASE_REF_STICKY_RE);
+  const headLabel = matchRefSpan(html, HEAD_REF_TOKEN_RE, HEAD_REF_STICKY_RE);
+  if (baseLabel) meta.baseLabel = baseLabel;
+  if (headLabel) meta.headLabel = headLabel;
 
   return meta;
 }
@@ -247,15 +279,10 @@ export class GitHubDiffClient {
       throw new Error(`Failed to fetch commit diff (HTTP ${diffRes.status}).`);
     }
 
-    const diffText = await diffRes.text();
-    let jsonData: unknown = null;
-    if (metaRes.ok) {
-      try {
-        jsonData = await metaRes.json();
-      } catch {
-        jsonData = null;
-      }
-    }
+    const [diffText, jsonData] = await Promise.all([
+      diffRes.text(),
+      metaRes.ok ? metaRes.json().catch(() => null) : Promise.resolve(null),
+    ]);
 
     const meta = extractCommitMetadata(jsonData, target.sha);
     const files = parseUnifiedDiff(diffText);
@@ -340,24 +367,49 @@ export class GitHubDiffClient {
     const headRepo = session.headRepo ?? session.target;
 
     try {
-      const [fetchedOriginal, modified] = await Promise.all([
-        file.status === 'added' || !session.baseSha
-          ? Promise.resolve('')
-          : this.fetchRawBlob(baseRepo, session.baseSha, file.oldPath),
-        file.status === 'deleted'
-          ? Promise.resolve('')
-          : this.fetchRawBlob(headRepo, session.headSha, file.newPath),
-      ]);
-
-      if (file.status === 'added' || session.baseSha) {
-        return { original: fetchedOriginal, modified };
+      if (file.status === 'added') {
+        const modified = await this.fetchRawBlob(headRepo, session.headSha, file.newPath);
+        return { original: '', modified };
       }
 
-      const original = reverseApplyPatch(modified, file.patch);
-      if (original === null) {
-        throw new Error('the file no longer matches this diff');
+      if (file.status === 'deleted') {
+        if (session.baseSha) {
+          const original = await this.fetchRawBlob(baseRepo, session.baseSha, file.oldPath);
+          return { original, modified: '' };
+        }
+        const original = reverseApplyPatch('', file.patch);
+        if (original === null) {
+          throw new Error('the file no longer matches this diff');
+        }
+        return { original, modified: '' };
       }
-      return { original, modified };
+
+      // Modified or renamed: fetch head only and reconstruct base locally from the unified patch.
+      // This halves raw GitHub HTTP requests; if the patch has no hunks or doesn't match, fetch base directly.
+      const modified = await this.fetchRawBlob(headRepo, session.headSha, file.newPath);
+
+      if (!session.baseSha) {
+        const original = reverseApplyPatch(modified, file.patch);
+        if (original === null) {
+          throw new Error('the file no longer matches this diff');
+        }
+        return { original, modified };
+      }
+
+      if (file.patch.includes('\n@@ ')) {
+        const reconstructed = reverseApplyPatch(modified, file.patch);
+        if (reconstructed !== null) {
+          return { original: reconstructed, modified };
+        }
+      } else if (
+        (file.status === 'renamed' && file.patch.includes('\nsimilarity index 100%')) ||
+        (file.patch.includes('\nold mode ') && file.patch.includes('\nnew mode '))
+      ) {
+        return { original: modified, modified };
+      }
+
+      const fetchedOriginal = await this.fetchRawBlob(baseRepo, session.baseSha, file.oldPath);
+      return { original: fetchedOriginal, modified };
     } catch (err) {
       const preview = extractHunkPreview(file.patch);
       return {

@@ -4,6 +4,7 @@ import {
   DEFAULT_SETTINGS,
   type ChangedFile,
   type DiffSession,
+  type FileContents,
   type FileStatus,
   type ViewerSettings,
 } from '../shared/types';
@@ -13,7 +14,8 @@ import { DARK_THEME, LIGHT_THEME, loadEditorFont, monaco } from './monacoSetup';
 import './viewer.css';
 
 const SETTINGS_KEY = 'gh_vscode_diff_settings_v2';
-const MAX_CONCURRENT_STACKED_LOADS = 3;
+const MAX_CONCURRENT_STACKED_FETCHES = 6;
+const MOUNT_FRAME_BUDGET_MS = 8;
 const CHEVRON = '<svg width="12" height="12" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" /></svg>';
 const TICK =
   '<svg class="file-tick" width="14" height="14" viewBox="0 0 14 14" role="img" aria-label="Viewed"><path d="M2.5 7.5 5.5 10.5 11.5 3.5" /></svg>';
@@ -37,16 +39,33 @@ interface StackedCardState {
   origModel: monaco.editor.ITextModel | null;
   modModel: monaco.editor.ITextModel | null;
   disposables: monaco.IDisposable[];
+  lastWidth: number;
   lastHeight: number;
+  heightSyncRaf: number;
+  isIntersecting: boolean;
+  appliedOptionsVersion: number;
+  appliedLayoutVersion: number;
+}
+
+interface PendingMount {
+  card: StackedCardState;
+  contents: FileContents;
+  token: number;
 }
 
 class DiffViewerApp {
   private readonly client = new GitHubDiffClient();
   private settings: ViewerSettings = { ...DEFAULT_SETTINGS };
   private session: DiffSession | null = null;
+  private sessionTotalAdd = 0;
+  private sessionTotalDel = 0;
+  private sessionFileByPath = new Map<string, ChangedFile>();
+  private fileSearchText = new Map<string, string>();
   private filteredFiles: ChangedFile[] = [];
   private activeFile: ChangedFile | null = null;
   private viewedPaths = new Set<string>();
+  private sidebarItemsByPath = new Map<string, HTMLButtonElement>();
+  private activeSidebarPath: string | null = null;
 
   // Single-file mode state
   private diffEditor: monaco.editor.IStandaloneDiffEditor | null = null;
@@ -58,11 +77,21 @@ class DiffViewerApp {
 
   // Stacked mode state
   private stackedCards = new Map<string, StackedCardState>();
+  private visibleCards = new Set<StackedCardState>();
+  private cardsWithHideOverride = new Set<StackedCardState>();
+  private optionsVersion = 0;
+  private layoutVersion = 0;
   private stackedObserver: IntersectionObserver | null = null;
   private stackedResizeObserver: ResizeObserver | null = null;
-  private readonly stackedLoadQueue = new LoadQueue<StackedCardState>(MAX_CONCURRENT_STACKED_LOADS, (card) =>
-    this.mountStackedCardEditor(card, this.stackedSessionToken)
+  private readonly stackedLoadQueue = new LoadQueue<{ card: StackedCardState; prioritize: boolean }>(
+    MAX_CONCURRENT_STACKED_FETCHES,
+    ({ card, prioritize }) => this.fetchStackedCardContents(card, this.stackedSessionToken, prioritize)
   );
+  private pendingPriorityMounts: PendingMount[] = [];
+  private pendingNormalMounts: PendingMount[] = [];
+  private pendingNormalMountHead = 0;
+  private mountRaf = 0;
+  private relayoutRaf = 0;
   private stackedSessionToken = 0;
   /**
    * Where we last scrolled to (a file or change), until the user scrolls. While set:
@@ -113,6 +142,16 @@ class DiffViewerApp {
   private readonly btnNextFile = document.getElementById('btn-next-file') as HTMLButtonElement;
 
   async init(): Promise<void> {
+    const params = new URLSearchParams(window.location.search);
+    const sourceUrl = params.get('url');
+    const initialFile = params.get('file');
+    const target = sourceUrl ? parseGitHubUrl(sourceUrl) : null;
+
+    // Kick off GitHub network fetch and font loading immediately in parallel with settings
+    const sessionPromise = target ? this.client.loadSession(target) : null;
+    sessionPromise?.catch(() => {});
+    const fontPromise = loadEditorFont();
+
     await this.loadSettings();
     this.applyTheme();
     // Narrow windows need the width for code; the View menu or B brings the list back
@@ -120,12 +159,6 @@ class DiffViewerApp {
     this.syncToolbarButtons();
     this.bindEvents();
     this.initSidebarResizer();
-    await loadEditorFont();
-    this.createSingleDiffEditor();
-
-    const params = new URLSearchParams(window.location.search);
-    const sourceUrl = params.get('url');
-    const initialFile = params.get('file');
 
     if (!sourceUrl) {
       this.showSingleShell();
@@ -137,8 +170,7 @@ class DiffViewerApp {
       return;
     }
 
-    const target = parseGitHubUrl(sourceUrl);
-    if (!target) {
+    if (!target || !sessionPromise) {
       this.showSingleShell();
       this.showEmptyState(`Unsupported GitHub URL:\n${sourceUrl}`);
       this.prTitleEl.textContent = 'Unsupported URL';
@@ -151,8 +183,9 @@ class DiffViewerApp {
     this.showEmptyState('Fetching diff from GitHub…');
 
     try {
-      const session = await this.client.loadSession(target);
+      const [session] = await Promise.all([sessionPromise, fontPromise]);
       this.session = session;
+      this.indexSessionFiles(session);
       this.loadViewedState();
       this.renderHeader(session);
       this.filteredFiles = [...session.files];
@@ -164,7 +197,7 @@ class DiffViewerApp {
       }
 
       const startFile =
-        (initialFile && session.files.find((f) => f.displayPath === initialFile)) ||
+        (initialFile && this.sessionFileByPath.get(initialFile)) ||
         session.files[0];
       this.activeFile = startFile;
       this.renderFileList();
@@ -173,6 +206,22 @@ class DiffViewerApp {
       const msg = err instanceof Error ? err.message : String(err);
       this.showEmptyState(`Could not load diff:\n\n${msg}`);
       this.prTitleEl.textContent = 'Failed to load diff';
+    }
+  }
+
+  private indexSessionFiles(session: DiffSession): void {
+    this.sessionTotalAdd = 0;
+    this.sessionTotalDel = 0;
+    this.sessionFileByPath.clear();
+    this.fileSearchText.clear();
+    for (const file of session.files) {
+      this.sessionTotalAdd += file.additions;
+      this.sessionTotalDel += file.deletions;
+      this.sessionFileByPath.set(file.displayPath, file);
+      this.fileSearchText.set(
+        file.displayPath,
+        `${file.displayPath.toLowerCase()}\0${file.oldPath.toLowerCase()}`
+      );
     }
   }
 
@@ -218,7 +267,7 @@ class DiffViewerApp {
     return { renderIndicators: inline, lineDecorationsWidth: inline ? 26 : 14 };
   }
 
-  /** Options that give both views the same look. */
+  /** Options that give both views the same look and disable unused rendering helpers. */
   private editorLook(): monaco.editor.IStandaloneDiffEditorConstructionOptions {
     return {
       fontFamily: "'Geist Mono Variable', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
@@ -229,6 +278,23 @@ class DiffViewerApp {
       renderLineHighlight: 'none',
       scrollBeyondLastLine: false,
       guides: { indentation: false },
+      renderValidationDecorations: 'off',
+    };
+  }
+
+  private buildSharedEditorOptions(): monaco.editor.IDiffEditorOptions {
+    return {
+      renderSideBySide: this.settings.renderSideBySide,
+      ...this.indicatorOptions(),
+      ignoreTrimWhitespace: this.settings.ignoreTrimWhitespace,
+      wordWrap: this.settings.wordWrap ? 'on' : 'off',
+      diffWordWrap: this.settings.wordWrap ? 'on' : 'off',
+      hideUnchangedRegions: {
+        enabled: this.settings.hideUnchangedRegions,
+        contextLineCount: 3,
+        minimumLineCount: 3,
+        revealLineCount: 20,
+      },
     };
   }
 
@@ -239,16 +305,7 @@ class DiffViewerApp {
       originalEditable: false,
       automaticLayout: true,
       diffAlgorithm: 'advanced',
-      renderSideBySide: this.settings.renderSideBySide,
-      ignoreTrimWhitespace: this.settings.ignoreTrimWhitespace,
-      wordWrap: this.settings.wordWrap ? 'on' : 'off',
-      diffWordWrap: this.settings.wordWrap ? 'on' : 'off',
-      hideUnchangedRegions: {
-        enabled: this.settings.hideUnchangedRegions,
-        contextLineCount: 3,
-        minimumLineCount: 3,
-        revealLineCount: 20,
-      },
+      ...this.buildSharedEditorOptions(),
       experimental: {
         showMoves: this.settings.showMoves,
       },
@@ -298,7 +355,7 @@ class DiffViewerApp {
     this.editorHostEl.classList.toggle('whole-file', isWholeFileChange(file));
     this.activeViewedEl.checked = this.viewedPaths.has(file.displayPath);
 
-    this.renderFileList();
+    this.highlightSidebarActiveItem(file.displayPath);
     this.setNotice(null);
     this.showEmptyState(`Loading ${file.displayPath}…`);
 
@@ -343,11 +400,14 @@ class DiffViewerApp {
       }
     });
 
+    // Prefetch adjacent files in both directions so [ and ] navigation is instant
     const idx = this.filteredFiles.findIndex((f) => f.displayPath === file.displayPath);
-    if (idx !== -1 && idx + 1 < this.filteredFiles.length) {
-      const nextFile = this.filteredFiles[idx + 1];
-      if (!nextFile.isBinary) {
-        void this.client.loadFileContents(this.session, nextFile);
+    if (idx !== -1) {
+      for (const neighborIdx of [idx + 1, idx - 1]) {
+        const neighbor = this.filteredFiles[neighborIdx];
+        if (neighbor && !neighbor.isBinary) {
+          void this.client.loadFileContents(this.session, neighbor);
+        }
       }
     }
   }
@@ -365,13 +425,28 @@ class DiffViewerApp {
 
     this.stackedObserver = new IntersectionObserver(
       (entries) => {
+        if (token !== this.stackedSessionToken) return;
+        let cardWidth = 0;
         for (const entry of entries) {
-          if (!entry.isIntersecting) continue;
           const filePath = (entry.target as HTMLElement).dataset.filepath;
           if (!filePath) continue;
           const card = this.stackedCards.get(filePath);
-          if (card && !card.collapsed && card.loadState === 'idle') {
-            this.enqueueStackedCardLoad(card, token);
+          if (!card) continue;
+
+          card.isIntersecting = entry.isIntersecting;
+          if (entry.isIntersecting) {
+            this.visibleCards.add(card);
+            if (card.appliedOptionsVersion !== this.optionsVersion) {
+              this.syncCardFullFileButton(card);
+            }
+            if (!card.collapsed && card.loadState === 'idle') {
+              this.enqueueStackedCardLoad(card, token);
+            } else if (card.editor && !card.collapsed && this.cardNeedsUpdate(card)) {
+              if (!cardWidth) cardWidth = card.mountEl.clientWidth || this.stackedHostEl.clientWidth;
+              this.flushCardPendingUpdates(card, cardWidth);
+            }
+          } else {
+            this.visibleCards.delete(card);
           }
         }
       },
@@ -385,6 +460,7 @@ class DiffViewerApp {
     this.stackedCardResizeObserver = new ResizeObserver(() => this.scrollToPinned('instant'));
 
     const visiblePaths = new Set(this.filteredFiles.map((f) => f.displayPath));
+    const fragment = document.createDocumentFragment();
 
     for (const file of this.session.files) {
       const card = this.createStackedCard(file, token);
@@ -392,18 +468,20 @@ class DiffViewerApp {
         card.cardEl.classList.add('hidden');
       }
       this.stackedCards.set(file.displayPath, card);
-      this.stackedHostEl.appendChild(card.cardEl);
+      fragment.appendChild(card.cardEl);
       this.stackedObserver.observe(card.cardEl);
       this.stackedCardResizeObserver.observe(card.cardEl);
     }
 
-    // Relayout all mounted stacked editors whenever container width changes (window or sidebar resize)
+    this.stackedHostEl.appendChild(fragment);
+
+    // Relayout visible stacked editors whenever container width changes (window or sidebar resize)
     let resizeRaf = 0;
     this.stackedResizeObserver = new ResizeObserver(() => {
       if (resizeRaf) cancelAnimationFrame(resizeRaf);
       resizeRaf = requestAnimationFrame(() => {
         resizeRaf = 0;
-        this.relayoutAllStackedCards();
+        this.relayoutVisibleStackedCards();
       });
     });
     this.stackedResizeObserver.observe(this.stackedHostEl);
@@ -521,7 +599,12 @@ class DiffViewerApp {
       origModel: null,
       modModel: null,
       disposables: [],
+      lastWidth: 0,
       lastHeight: 0,
+      heightSyncRaf: 0,
+      isIntersecting: false,
+      appliedOptionsVersion: this.optionsVersion,
+      appliedLayoutVersion: this.layoutVersion,
     };
 
     leftEl.addEventListener('click', () => {
@@ -537,6 +620,7 @@ class DiffViewerApp {
       e.stopPropagation();
       const currentlyHidden = state.hideUnchangedOverride ?? this.settings.hideUnchangedRegions;
       state.hideUnchangedOverride = !currentlyHidden;
+      this.cardsWithHideOverride.add(state);
       this.syncCardFullFileButton(state);
       if (state.editor) {
         state.editor.updateOptions({
@@ -547,7 +631,8 @@ class DiffViewerApp {
             revealLineCount: 20,
           },
         });
-        requestAnimationFrame(() => this.syncStackedCardHeight(state));
+        state.appliedLayoutVersion = -1;
+        this.scheduleCardHeightSync(state, token);
       }
     });
 
@@ -576,7 +661,8 @@ class DiffViewerApp {
       if (card.loadState === 'idle') {
         this.enqueueStackedCardLoad(card, token, true);
       } else if (card.editor) {
-        requestAnimationFrame(() => this.syncStackedCardHeight(card));
+        this.flushCardPendingUpdates(card);
+        this.scheduleCardHeightSync(card, token);
       }
     }
   }
@@ -592,13 +678,83 @@ class DiffViewerApp {
     card.loadState = 'loading';
     card.placeholderEl.textContent = `Loading ${card.file.displayPath}…`;
 
-    this.stackedLoadQueue.add(card, prioritize);
+    this.stackedLoadQueue.add({ card, prioritize }, prioritize);
   }
 
-  private async mountStackedCardEditor(card: StackedCardState, token: number): Promise<void> {
+  private async fetchStackedCardContents(
+    card: StackedCardState,
+    token: number,
+    prioritize: boolean
+  ): Promise<void> {
     if (!this.session || token !== this.stackedSessionToken) return;
 
     const contents = await this.client.loadFileContents(this.session, card.file);
+    if (token !== this.stackedSessionToken || this.settings.viewMode !== 'stacked') {
+      return;
+    }
+
+    const job: PendingMount = { card, contents, token };
+    if (prioritize) {
+      this.pendingPriorityMounts.push(job);
+    } else {
+      this.pendingNormalMounts.push(job);
+    }
+    this.drainPendingMounts();
+  }
+
+  private dequeuePendingMount(): PendingMount | undefined {
+    if (this.pendingPriorityMounts.length > 0) {
+      return this.pendingPriorityMounts.pop();
+    }
+    if (this.pendingNormalMountHead < this.pendingNormalMounts.length) {
+      const next = this.pendingNormalMounts[this.pendingNormalMountHead++];
+      if (this.pendingNormalMountHead === this.pendingNormalMounts.length) {
+        this.pendingNormalMounts.length = 0;
+        this.pendingNormalMountHead = 0;
+      } else if (
+        this.pendingNormalMountHead > 64 &&
+        this.pendingNormalMountHead * 2 >= this.pendingNormalMounts.length
+      ) {
+        this.pendingNormalMounts = this.pendingNormalMounts.slice(this.pendingNormalMountHead);
+        this.pendingNormalMountHead = 0;
+      }
+      return next;
+    }
+    return undefined;
+  }
+
+  private hasPendingMounts(): boolean {
+    return (
+      this.pendingPriorityMounts.length > 0 ||
+      this.pendingNormalMountHead < this.pendingNormalMounts.length
+    );
+  }
+
+  private drainPendingMounts(): void {
+    if (!this.hasPendingMounts()) return;
+
+    const budgetEnd = performance.now() + MOUNT_FRAME_BUDGET_MS;
+
+    while (true) {
+      const next = this.dequeuePendingMount();
+      if (!next) return;
+      if (next.token !== this.stackedSessionToken || this.settings.viewMode !== 'stacked') {
+        continue;
+      }
+      this.mountStackedCardEditor(next.card, next.contents, next.token);
+      if (performance.now() >= budgetEnd && this.hasPendingMounts()) {
+        if (!this.mountRaf) {
+          this.mountRaf = requestAnimationFrame(() => {
+            this.mountRaf = 0;
+            this.drainPendingMounts();
+          });
+        }
+        return;
+      }
+    }
+  }
+
+  private mountStackedCardEditor(card: StackedCardState, contents: FileContents, token: number): void {
     if (token !== this.stackedSessionToken || this.settings.viewMode !== 'stacked') {
       return;
     }
@@ -617,10 +773,7 @@ class DiffViewerApp {
       originalEditable: false,
       automaticLayout: false,
       diffAlgorithm: 'advanced',
-      renderSideBySide: this.settings.renderSideBySide,
-      ignoreTrimWhitespace: this.settings.ignoreTrimWhitespace,
-      wordWrap: this.settings.wordWrap ? 'on' : 'off',
-      diffWordWrap: this.settings.wordWrap ? 'on' : 'off',
+      ...this.buildSharedEditorOptions(),
       hideUnchangedRegions: {
         enabled: card.hideUnchangedOverride ?? this.settings.hideUnchangedRegions,
         contextLineCount: 3,
@@ -649,8 +802,10 @@ class DiffViewerApp {
       overviewRulerLanes: 0,
       scrollBeyondLastLine: false,
     };
-    editor.getOriginalEditor().updateOptions(childScrollbarOpts);
-    editor.getModifiedEditor().updateOptions(childScrollbarOpts);
+    const origEditor = editor.getOriginalEditor();
+    const modEditor = editor.getModifiedEditor();
+    origEditor.updateOptions(childScrollbarOpts);
+    modEditor.updateOptions(childScrollbarOpts);
 
     const lang = detectMonacoLanguage(card.file.displayPath);
     const origModel = monaco.editor.createModel(contents.original, lang);
@@ -660,14 +815,11 @@ class DiffViewerApp {
     card.origModel = origModel;
     card.modModel = modModel;
     card.loadState = 'loaded';
+    card.appliedOptionsVersion = this.optionsVersion;
+    card.appliedLayoutVersion = -1;
 
-    const scheduleHeightSync = () => {
-      if (token !== this.stackedSessionToken || card.collapsed) return;
-      requestAnimationFrame(() => this.syncStackedCardHeight(card));
-    };
+    const scheduleHeightSync = () => this.scheduleCardHeightSync(card, token);
 
-    const origEditor = editor.getOriginalEditor();
-    const modEditor = editor.getModifiedEditor();
     card.disposables.push(
       origEditor.onDidContentSizeChange(scheduleHeightSync),
       modEditor.onDidContentSizeChange(scheduleHeightSync),
@@ -682,12 +834,55 @@ class DiffViewerApp {
     );
 
     editor.setModel({ original: origModel, modified: modModel });
-    this.syncStackedCardHeight(card);
+    this.syncStackedCardHeight(card, undefined, true);
   }
 
-  private syncStackedCardHeight(card: StackedCardState): void {
+  private cardNeedsUpdate(card: StackedCardState): boolean {
+    return (
+      card.appliedOptionsVersion !== this.optionsVersion ||
+      card.appliedLayoutVersion !== this.layoutVersion
+    );
+  }
+
+  private scheduleCardHeightSync(card: StackedCardState, token: number): void {
+    if (token !== this.stackedSessionToken || card.collapsed || card.heightSyncRaf) return;
+    card.heightSyncRaf = requestAnimationFrame(() => {
+      card.heightSyncRaf = 0;
+      if (token !== this.stackedSessionToken || card.collapsed) return;
+      this.syncStackedCardHeight(card);
+    });
+  }
+
+  private flushCardPendingUpdates(card: StackedCardState, knownWidth?: number): void {
+    if (!card.editor || card.collapsed || card.cardEl.classList.contains('hidden')) return;
+    let forceLayout = false;
+    if (card.appliedOptionsVersion !== this.optionsVersion) {
+      card.appliedOptionsVersion = this.optionsVersion;
+      this.syncCardFullFileButton(card);
+      const opts = this.buildSharedEditorOptions();
+      if (card.hideUnchangedOverride !== null) {
+        opts.hideUnchangedRegions = {
+          enabled: card.hideUnchangedOverride,
+          contextLineCount: 3,
+          minimumLineCount: 3,
+          revealLineCount: 20,
+        };
+      }
+      card.editor.updateOptions(opts);
+      forceLayout = true;
+    }
+    if (forceLayout || card.appliedLayoutVersion !== this.layoutVersion) {
+      this.syncStackedCardHeight(card, knownWidth, forceLayout);
+    }
+  }
+
+  private syncStackedCardHeight(
+    card: StackedCardState,
+    knownWidth?: number,
+    forceLayout = false
+  ): void {
     if (!card.editor || card.collapsed) return;
-    const width = card.mountEl.clientWidth || this.stackedHostEl.clientWidth;
+    const width = knownWidth ?? (card.mountEl.clientWidth || this.stackedHostEl.clientWidth);
     if (width <= 0) return;
 
     const origH = card.editor.getOriginalEditor().getContentHeight();
@@ -695,24 +890,58 @@ class DiffViewerApp {
     const rawHeight = this.settings.renderSideBySide ? Math.max(origH, modH) : modH;
     const height = Math.max(60, Math.ceil(rawHeight) + 8);
 
+    const sizeChanged = width !== card.lastWidth || height !== card.lastHeight;
     if (height !== card.lastHeight || card.mountEl.style.height !== `${height}px`) {
       card.lastHeight = height;
       card.mountEl.style.height = `${height}px`;
     }
-    card.editor.layout({ width, height });
+    card.appliedLayoutVersion = this.layoutVersion;
+    if (sizeChanged || forceLayout) {
+      card.lastWidth = width;
+      card.editor.layout({ width, height });
+    }
   }
 
-  private relayoutAllStackedCards(): void {
-    for (const card of this.stackedCards.values()) {
-      if (card.editor && !card.collapsed && !card.cardEl.classList.contains('hidden')) {
-        this.syncStackedCardHeight(card);
+  private scheduleVisibleRelayout(forceLayout = false): void {
+    if (forceLayout) this.forceRelayoutPending = true;
+    if (this.relayoutRaf) return;
+    this.relayoutRaf = requestAnimationFrame(() => {
+      this.relayoutRaf = 0;
+      const force = this.forceRelayoutPending;
+      this.forceRelayoutPending = false;
+      this.relayoutVisibleStackedCards(force);
+    });
+  }
+
+  private forceRelayoutPending = false;
+
+  private relayoutVisibleStackedCards(forceLayout = false): void {
+    this.layoutVersion++;
+    let sharedWidth = 0;
+    for (const card of this.visibleCards) {
+      if (!card.editor || card.collapsed || card.cardEl.classList.contains('hidden')) continue;
+      if (!sharedWidth) {
+        sharedWidth = card.mountEl.clientWidth || this.stackedHostEl.clientWidth;
       }
+      this.syncStackedCardHeight(card, sharedWidth, forceLayout);
     }
   }
 
   private disposeStackedView(): void {
     this.stackedSessionToken++;
     this.stackedLoadQueue.clear();
+    this.pendingPriorityMounts.length = 0;
+    this.pendingNormalMounts.length = 0;
+    this.pendingNormalMountHead = 0;
+    this.forceRelayoutPending = false;
+    if (this.mountRaf) {
+      cancelAnimationFrame(this.mountRaf);
+      this.mountRaf = 0;
+    }
+    if (this.relayoutRaf) {
+      cancelAnimationFrame(this.relayoutRaf);
+      this.relayoutRaf = 0;
+    }
     this.stackedObserver?.disconnect();
     this.stackedObserver = null;
     this.stackedResizeObserver?.disconnect();
@@ -720,8 +949,14 @@ class DiffViewerApp {
     this.stackedCardResizeObserver?.disconnect();
     this.stackedCardResizeObserver = null;
     this.pinnedScrollTop = null;
+    this.visibleCards.clear();
+    this.cardsWithHideOverride.clear();
 
     for (const card of this.stackedCards.values()) {
+      if (card.heightSyncRaf) {
+        cancelAnimationFrame(card.heightSyncRaf);
+        card.heightSyncRaf = 0;
+      }
       for (const d of card.disposables) {
         d.dispose();
       }
@@ -772,6 +1007,8 @@ class DiffViewerApp {
       this.setCardCollapsed(card, false, this.stackedSessionToken);
     } else if (card.loadState === 'idle') {
       this.enqueueStackedCardLoad(card, this.stackedSessionToken, true);
+    } else if (card.editor && this.cardNeedsUpdate(card)) {
+      this.flushCardPendingUpdates(card);
     }
     this.setStackedActiveFile(file, true);
     this.pinnedScrollTop = () => card.cardEl.offsetTop;
@@ -787,17 +1024,28 @@ class DiffViewerApp {
 
   private syncActiveCardFromScroll(): void {
     if (this.pinnedScrollTop) return;
-    if (this.settings.viewMode !== 'stacked' || this.filteredFiles.length === 0) return;
-    const hostTop = this.stackedHostEl.getBoundingClientRect().top;
+    const files = this.filteredFiles;
+    if (this.settings.viewMode !== 'stacked' || files.length === 0) return;
+
+    const threshold = this.stackedHostEl.getBoundingClientRect().top + 48;
+
+    // Cards in `filteredFiles` are visible and strictly ordered top-to-bottom, so binary search finds
+    // the first card whose bottom extends past `threshold` in O(log N) layout reads.
+    let lo = 0;
+    let hi = files.length - 1;
     let bestFile: ChangedFile | null = null;
 
-    for (const file of this.filteredFiles) {
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const file = files[mid];
       const card = this.stackedCards.get(file.displayPath);
-      if (!card || card.cardEl.classList.contains('hidden')) continue;
+      if (!card) break;
       const rect = card.cardEl.getBoundingClientRect();
-      if (rect.bottom > hostTop + 48) {
+      if (rect.bottom > threshold) {
         bestFile = file;
-        break;
+        hi = mid - 1;
+      } else {
+        lo = mid + 1;
       }
     }
 
@@ -825,29 +1073,32 @@ class DiffViewerApp {
   }
 
   private updateEditorOptions(): void {
-    const sharedOpts: monaco.editor.IDiffEditorOptions = {
-      renderSideBySide: this.settings.renderSideBySide,
-      ...this.indicatorOptions(),
-      ignoreTrimWhitespace: this.settings.ignoreTrimWhitespace,
-      wordWrap: this.settings.wordWrap ? 'on' : 'off',
-      diffWordWrap: this.settings.wordWrap ? 'on' : 'off',
-      hideUnchangedRegions: {
-        enabled: this.settings.hideUnchangedRegions,
-        contextLineCount: 3,
-        minimumLineCount: 3,
-        revealLineCount: 20,
-      },
-    };
-
+    const sharedOpts = this.buildSharedEditorOptions();
     this.diffEditor?.updateOptions(sharedOpts);
 
-    for (const card of this.stackedCards.values()) {
+    // Clear per-card overrides in O(overrides) and bump generation counters so off-screen cards
+    // pick up the new options lazily in O(1) when they re-enter the viewport.
+    for (const card of this.cardsWithHideOverride) {
       card.hideUnchangedOverride = null;
       this.syncCardFullFileButton(card);
-      if (card.editor) {
+    }
+    this.cardsWithHideOverride.clear();
+
+    this.optionsVersion++;
+    this.layoutVersion++;
+
+    let needsVisibleRelayout = false;
+    for (const card of this.visibleCards) {
+      this.syncCardFullFileButton(card);
+      if (card.editor && !card.collapsed && !card.cardEl.classList.contains('hidden')) {
+        card.appliedOptionsVersion = this.optionsVersion;
         card.editor.updateOptions(sharedOpts);
-        requestAnimationFrame(() => this.syncStackedCardHeight(card));
+        needsVisibleRelayout = true;
       }
+    }
+
+    if (needsVisibleRelayout) {
+      this.scheduleVisibleRelayout(true);
     }
   }
 
@@ -888,11 +1139,7 @@ class DiffViewerApp {
     if (!this.session) return;
     const query = this.fileFilterEl.value.trim().toLowerCase();
     this.filteredFiles = query
-      ? this.session.files.filter(
-          (f) =>
-            f.displayPath.toLowerCase().includes(query) ||
-            f.oldPath.toLowerCase().includes(query)
-        )
+      ? this.session.files.filter((f) => this.fileSearchText.get(f.displayPath)!.includes(query))
       : [...this.session.files];
 
     if (this.settings.viewMode === 'stacked') {
@@ -900,44 +1147,83 @@ class DiffViewerApp {
       for (const [path, card] of this.stackedCards) {
         card.cardEl.classList.toggle('hidden', !visible.has(path));
       }
-      requestAnimationFrame(() => this.relayoutAllStackedCards());
+      this.scheduleVisibleRelayout();
     }
 
     this.renderFileList();
   }
 
   private highlightSidebarActiveItem(activePath: string): void {
-    const items = this.fileListEl.querySelectorAll<HTMLElement>('.file-item');
-    for (const el of items) {
-      const active = el.dataset.filepath === activePath;
-      el.classList.toggle('active', active);
-      el.setAttribute('aria-current', String(active));
+    if (this.activeSidebarPath && this.activeSidebarPath !== activePath) {
+      const prevEl = this.sidebarItemsByPath.get(this.activeSidebarPath);
+      if (prevEl) {
+        prevEl.classList.remove('active');
+        prevEl.setAttribute('aria-current', 'false');
+      }
     }
+    const nextEl = this.sidebarItemsByPath.get(activePath);
+    if (nextEl) {
+      nextEl.classList.add('active');
+      nextEl.setAttribute('aria-current', 'true');
+    }
+    this.activeSidebarPath = activePath;
     this.updateFileNavButtons();
+  }
+
+  private updateViewedProgress(): void {
+    if (!this.session) return;
+    const { files } = this.session;
+    let viewedCount = 0;
+    for (let i = 0; i < files.length; i++) {
+      if (this.viewedPaths.has(files[i].displayPath)) viewedCount++;
+    }
+    this.progressTextEl.textContent = `${viewedCount} of ${files.length} viewed`;
+    this.progressBarEl.style.width = `${files.length ? (viewedCount / files.length) * 100 : 0}%`;
+    this.progressEl.classList.toggle('hidden', files.length === 0);
+    this.changeNavEl.classList.toggle('hidden', files.length === 0);
+  }
+
+  private updateSidebarViewedItem(filePath: string, viewed: boolean): void {
+    const item = this.sidebarItemsByPath.get(filePath);
+    if (item) {
+      item.classList.toggle('viewed', viewed);
+      item.querySelector('.file-tick')?.remove();
+      item.querySelector('.file-stats')?.remove();
+      if (viewed) {
+        item.insertAdjacentHTML('beforeend', TICK);
+      } else {
+        const file = this.sessionFileByPath.get(filePath);
+        if (file) {
+          const stats = document.createElement('span');
+          stats.className = 'file-stats';
+          renderFileStats(stats, file);
+          item.appendChild(stats);
+        }
+      }
+    }
+    this.updateViewedProgress();
   }
 
   private renderFileList(): void {
     if (!this.session) return;
 
     const { files } = this.session;
-    const totalAdd = files.reduce((sum, f) => sum + f.additions, 0);
-    const totalDel = files.reduce((sum, f) => sum + f.deletions, 0);
-    const viewedCount = files.filter((f) => this.viewedPaths.has(f.displayPath)).length;
     const shown = this.filteredFiles.length;
 
     const count = shown === files.length ? `${shown}` : `${shown} of ${files.length}`;
     this.fileSummaryEl.innerHTML = `
       <span>${count} ${files.length === 1 ? 'file' : 'files'}</span>
-      <span class="file-stats"><span class="stat-add">+${totalAdd}</span><span class="stat-del">\u2212${totalDel}</span></span>
+      <span class="file-stats"><span class="stat-add">+${this.sessionTotalAdd}</span><span class="stat-del">\u2212${this.sessionTotalDel}</span></span>
     `;
-    this.progressTextEl.textContent = `${viewedCount} of ${files.length} viewed`;
-    this.progressBarEl.style.width = `${files.length ? (viewedCount / files.length) * 100 : 0}%`;
-    this.progressEl.classList.toggle('hidden', files.length === 0);
-    this.changeNavEl.classList.toggle('hidden', files.length === 0);
+    this.updateViewedProgress();
 
     // Rebuilding the list would drop keyboard focus from it
     const hadFocus = this.fileListEl.contains(document.activeElement);
-    this.fileListEl.innerHTML = '';
+    this.sidebarItemsByPath.clear();
+    this.activeSidebarPath = this.activeFile?.displayPath ?? null;
+
+    const fragment = document.createDocumentFragment();
+    let focusTarget: HTMLButtonElement | null = null;
 
     // Files keep the diff's order, which [ ] and F7 follow, so a folder's heading can appear more than once
     let lastDir: string | null = null;
@@ -949,7 +1235,7 @@ class DiffViewerApp {
         heading.className = 'file-group';
         heading.textContent = dir.replace(/\/$/, '') || 'Project root';
         heading.title = heading.textContent;
-        this.fileListEl.appendChild(heading);
+        fragment.appendChild(heading);
       }
 
       const active = this.activeFile?.displayPath === file.displayPath;
@@ -957,8 +1243,8 @@ class DiffViewerApp {
       const item = document.createElement('button');
       item.type = 'button';
       item.className = 'file-item';
-      item.classList.toggle('active', active);
-      item.classList.toggle('viewed', viewed);
+      if (active) item.classList.add('active');
+      if (viewed) item.classList.add('viewed');
       item.dataset.filepath = file.displayPath;
       item.title = file.displayPath;
       item.setAttribute('aria-current', String(active));
@@ -985,17 +1271,13 @@ class DiffViewerApp {
         item.appendChild(stats);
       }
 
-      item.addEventListener('click', () => {
-        if (this.settings.viewMode === 'stacked') {
-          this.scrollToStackedFile(file);
-        } else {
-          void this.selectSingleFile(file);
-        }
-      });
-
-      this.fileListEl.appendChild(item);
-      if (hadFocus && active) item.focus({ preventScroll: true });
+      this.sidebarItemsByPath.set(file.displayPath, item);
+      fragment.appendChild(item);
+      if (hadFocus && active) focusTarget = item;
     }
+
+    this.fileListEl.replaceChildren(fragment);
+    if (focusTarget) focusTarget.focus({ preventScroll: true });
 
     this.updateFileNavButtons();
   }
@@ -1027,6 +1309,9 @@ class DiffViewerApp {
   private goToStackedChange(direction: 'next' | 'previous'): void {
     if (!this.activeFile) return;
     const card = this.stackedCards.get(this.activeFile.displayPath);
+    if (card?.editor && this.cardNeedsUpdate(card)) {
+      this.flushCardPendingUpdates(card);
+    }
     const changes = card?.editor?.getLineChanges() ?? [];
 
     if (changes.length === 0) {
@@ -1072,8 +1357,7 @@ class DiffViewerApp {
       } else {
         void this.selectSingleFile(nextFile);
       }
-      const activeEl = this.fileListEl.querySelectorAll('.file-item')[nextIdx];
-      activeEl?.scrollIntoView({ block: 'nearest' });
+      this.sidebarItemsByPath.get(nextFile.displayPath)?.scrollIntoView({ block: 'nearest' });
     }
   }
 
@@ -1108,7 +1392,7 @@ class DiffViewerApp {
       this.setCardCollapsed(card, checked, this.stackedSessionToken);
     }
     this.saveViewedState();
-    this.renderFileList();
+    this.updateSidebarViewedItem(filePath, checked);
   }
 
   private viewedStorageKey(): string {
@@ -1157,11 +1441,25 @@ class DiffViewerApp {
   }
 
   private bindEvents(): void {
+    // Delegated click handler for sidebar items (avoids attaching N closures per render)
+    this.fileListEl.addEventListener('click', (e) => {
+      const item = (e.target as Element | null)?.closest<HTMLButtonElement>('.file-item');
+      const filePath = item?.dataset.filepath;
+      if (!filePath) return;
+      const file = this.sessionFileByPath.get(filePath);
+      if (!file) return;
+      if (this.settings.viewMode === 'stacked') {
+        this.scrollToStackedFile(file);
+      } else {
+        void this.selectSingleFile(file);
+      }
+    });
+
     this.btnToggleSidebar.addEventListener('click', () => {
       this.sidebarEl.classList.toggle('collapsed');
       this.syncToolbarButtons();
       this.diffEditor?.layout();
-      requestAnimationFrame(() => this.relayoutAllStackedCards());
+      this.scheduleVisibleRelayout();
     });
 
     this.btnViewMenu.addEventListener('click', () => this.setMenuOpen(this.menuEl.classList.contains('hidden')));
@@ -1227,13 +1525,17 @@ class DiffViewerApp {
 
     // Track visible file while scrolling in stacked mode
     let scrollRaf = 0;
-    this.stackedHostEl.addEventListener('scroll', () => {
-      if (scrollRaf) return;
-      scrollRaf = requestAnimationFrame(() => {
-        scrollRaf = 0;
-        this.syncActiveCardFromScroll();
-      });
-    });
+    this.stackedHostEl.addEventListener(
+      'scroll',
+      () => {
+        if (scrollRaf) return;
+        scrollRaf = requestAnimationFrame(() => {
+          scrollRaf = 0;
+          this.syncActiveCardFromScroll();
+        });
+      },
+      { passive: true }
+    );
 
     // The user is scrolling (wheel, touch, scrollbar or keyboard), so follow the scroll position again
     const unpinActiveFile = () => {
@@ -1304,6 +1606,8 @@ class DiffViewerApp {
 
   private initSidebarResizer(): void {
     let dragging = false;
+    let pendingWidth = 0;
+    let dragRaf = 0;
 
     this.resizerEl.addEventListener('mousedown', (e) => {
       e.preventDefault();
@@ -1314,10 +1618,14 @@ class DiffViewerApp {
 
     window.addEventListener('mousemove', (e) => {
       if (!dragging) return;
-      const width = Math.max(180, Math.min(560, e.clientX));
-      this.sidebarEl.style.width = `${width}px`;
-      this.diffEditor?.layout();
-      this.relayoutAllStackedCards();
+      pendingWidth = Math.max(180, Math.min(560, e.clientX));
+      if (dragRaf) return;
+      dragRaf = requestAnimationFrame(() => {
+        dragRaf = 0;
+        this.sidebarEl.style.width = `${pendingWidth}px`;
+        this.diffEditor?.layout();
+        this.relayoutVisibleStackedCards(true);
+      });
     });
 
     window.addEventListener('mouseup', () => {
@@ -1325,6 +1633,13 @@ class DiffViewerApp {
       dragging = false;
       this.resizerEl.classList.remove('dragging');
       document.body.style.cursor = '';
+      if (dragRaf) {
+        cancelAnimationFrame(dragRaf);
+        dragRaf = 0;
+        this.sidebarEl.style.width = `${pendingWidth}px`;
+        this.diffEditor?.layout();
+        this.relayoutVisibleStackedCards(true);
+      }
     });
   }
 

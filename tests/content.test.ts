@@ -33,4 +33,21 @@ describe('Diffman button on GitHub', () => {
     button().click();
     expect(reload).toHaveBeenCalledOnce();
   });
+
+  it('replaces a cloned/foreign button without a live handler and removes the button on non-diff pages', async () => {
+    const stale = button().cloneNode(true) as HTMLButtonElement;
+    button().replaceWith(stale);
+    document.body.appendChild(document.createElement('span'));
+    await new Promise((r) => setTimeout(r, 30));
+
+    button().click();
+    expect(runtime.sendMessage).toHaveBeenCalledOnce();
+
+    (window as unknown as { happyDOM: { setURL(url: string): void } }).happyDOM.setURL(
+      'https://github.com/o/r/issues/1'
+    );
+    window.dispatchEvent(new Event('turbo:load'));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(document.getElementById('gh-vscode-diff-btn')).toBeNull();
+  });
 });

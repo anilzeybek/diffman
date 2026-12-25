@@ -111,4 +111,36 @@ describe('files that cannot be fetched', () => {
     const contents = await new GitHubDiffClient().loadFileContents(s, s.files[0]);
     expect(contents).toMatchObject({ modified: 'keep\nnew', fallbackPatchOnly: true });
   });
+
+  it('reconstructs base from head + patch without fetching base, and falls back to base on mismatch', async () => {
+    const baseSha = 'b'.repeat(40);
+    const headSha = 'h'.repeat(40);
+    const requested = stubGitHub({
+      [`${R}/raw/${headSha}/f`]: 'keep\nnew\n',
+      [`${R}/raw/${baseSha}/f`]: 'keep\nold\n',
+    });
+    const s = session(DIFF);
+    const contents = await new GitHubDiffClient().loadFileContents(s, s.files[0]);
+    expect(contents).toEqual({ original: 'keep\nold\n', modified: 'keep\nnew\n' });
+    expect(requested).toEqual([`${R}/raw/${headSha}/f`]);
+
+    // When head does not match the patch, fall back to fetching baseSha directly
+    const fallbackRequested = stubGitHub({
+      [`${R}/raw/${headSha}/f`]: 'diverged\n',
+      [`${R}/raw/${baseSha}/f`]: 'actual base\n',
+    });
+    const fallbackContents = await new GitHubDiffClient().loadFileContents(s, s.files[0]);
+    expect(fallbackContents).toEqual({ original: 'actual base\n', modified: 'diverged\n' });
+    expect(fallbackRequested).toEqual([`${R}/raw/${headSha}/f`, `${R}/raw/${baseSha}/f`]);
+  });
+
+  it('avoids base fetch for 100% renames and mode-only changes', async () => {
+    const headSha = 'h'.repeat(40);
+    const requested = stubGitHub({ [`${R}/raw/${headSha}/f`]: 'same content\n' });
+
+    const modeSession = session('diff --git a/f b/f\nold mode 100644\nnew mode 100755');
+    const modeContents = await new GitHubDiffClient().loadFileContents(modeSession, modeSession.files[0]);
+    expect(modeContents).toEqual({ original: 'same content\n', modified: 'same content\n' });
+    expect(requested).toEqual([`${R}/raw/${headSha}/f`]);
+  });
 });

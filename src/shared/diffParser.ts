@@ -1,51 +1,70 @@
 import type { ChangedFile, FileStatus } from './types';
 
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder('utf-8');
+const HUNK_HEADER_RE = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+
+const ESCAPE_BYTES: Record<number, number> = {
+  97: 0x07, // a
+  98: 0x08, // b
+  102: 0x0c, // f
+  110: 0x0a, // n
+  114: 0x0d, // r
+  116: 0x09, // t
+  118: 0x0b, // v
+  92: 0x5c, // \
+  34: 0x22, // "
+};
+
 /**
  * Unquote a Git C-quoted filename (e.g. `"path/with spaces/\303\251.txt"`).
  */
 export function unquoteGitPath(raw: string): string {
   const trimmed = raw.trim();
-  if (!(trimmed.startsWith('"') && trimmed.endsWith('"'))) {
+  const len = trimmed.length;
+  if (len < 2 || trimmed.charCodeAt(0) !== 34 || trimmed.charCodeAt(len - 1) !== 34) {
     return trimmed;
   }
 
-  const inner = trimmed.slice(1, -1);
+  const end = len - 1;
   const bytes: number[] = [];
 
-  for (let i = 0; i < inner.length; i++) {
-    const ch = inner[i];
-    if (ch === '\\' && i + 1 < inner.length) {
-      const next = inner[i + 1];
+  for (let i = 1; i < end; i++) {
+    const code = trimmed.charCodeAt(i);
+    if (code === 92 /* '\\' */ && i + 1 < end) {
+      const next = trimmed.charCodeAt(i + 1);
       // Octal escape sequence \NNN (UTF-8 byte)
-      if (/[0-7]/.test(next) && i + 3 < inner.length && /[0-7]{3}/.test(inner.slice(i + 1, i + 4))) {
-        bytes.push(Number.parseInt(inner.slice(i + 1, i + 4), 8));
-        i += 3;
-        continue;
+      if (next >= 48 && next <= 55 && i + 3 < end) {
+        const d2 = trimmed.charCodeAt(i + 2);
+        const d3 = trimmed.charCodeAt(i + 3);
+        if (d2 >= 48 && d2 <= 55 && d3 >= 48 && d3 <= 55) {
+          bytes.push(((next - 48) << 6) | ((d2 - 48) << 3) | (d3 - 48));
+          i += 3;
+          continue;
+        }
       }
-      const escapes: Record<string, number> = {
-        a: 0x07,
-        b: 0x08,
-        f: 0x0c,
-        n: 0x0a,
-        r: 0x0d,
-        t: 0x09,
-        v: 0x0b,
-        '\\': 0x5c,
-        '"': 0x22,
-      };
-      if (next in escapes) {
-        bytes.push(escapes[next]);
+      const escaped = ESCAPE_BYTES[next];
+      if (escaped !== undefined) {
+        bytes.push(escaped);
         i += 1;
         continue;
       }
     }
-    const encoded = new TextEncoder().encode(ch);
-    for (const b of encoded) {
-      bytes.push(b);
+
+    if (code < 0x80) {
+      bytes.push(code);
+    } else {
+      const cp = trimmed.codePointAt(i)!;
+      const charStr = cp > 0xffff ? trimmed.slice(i, i + 2) : trimmed[i];
+      if (cp > 0xffff) i += 1;
+      const encoded = textEncoder.encode(charStr);
+      for (let j = 0; j < encoded.length; j++) {
+        bytes.push(encoded[j]);
+      }
     }
   }
 
-  return new TextDecoder('utf-8').decode(new Uint8Array(bytes));
+  return textDecoder.decode(new Uint8Array(bytes));
 }
 
 function stripDiffPrefix(path: string, expectedPrefix: 'a/' | 'b/'): string {
@@ -83,19 +102,24 @@ export function parseDiffGitHeader(headerLine: string): [string, string] | null 
 
   // For unquoted paths (even with spaces), try exact midpoint match first (most files aren't renamed)
   const midSplit = ' b/';
-  const candidates: number[] = [];
-  let idx = rest.indexOf(midSplit);
+  const firstIdx = rest.indexOf(midSplit);
+  if (firstIdx === -1) {
+    return null;
+  }
+
+  const secondIdx = rest.indexOf(midSplit, firstIdx + 1);
+  if (secondIdx === -1) {
+    return [
+      stripDiffPrefix(rest.slice(0, firstIdx), 'a/'),
+      stripDiffPrefix(rest.slice(firstIdx + 1), 'b/'),
+    ];
+  }
+
+  const candidates: number[] = [firstIdx, secondIdx];
+  let idx = rest.indexOf(midSplit, secondIdx + 1);
   while (idx !== -1) {
     candidates.push(idx);
     idx = rest.indexOf(midSplit, idx + 1);
-  }
-
-  if (candidates.length === 1) {
-    const splitAt = candidates[0];
-    return [
-      stripDiffPrefix(rest.slice(0, splitAt), 'a/'),
-      stripDiffPrefix(rest.slice(splitAt + 1), 'b/'),
-    ];
   }
 
   // Prefer a split where oldPath === newPath (handles paths containing literal " b/")
@@ -107,28 +131,33 @@ export function parseDiffGitHeader(headerLine: string): [string, string] | null 
     }
   }
 
-  if (candidates.length > 0) {
-    const splitAt = candidates[candidates.length - 1];
-    return [
-      stripDiffPrefix(rest.slice(0, splitAt), 'a/'),
-      stripDiffPrefix(rest.slice(splitAt + 1), 'b/'),
-    ];
-  }
-
-  return null;
+  const splitAt = candidates[candidates.length - 1];
+  return [
+    stripDiffPrefix(rest.slice(0, splitAt), 'a/'),
+    stripDiffPrefix(rest.slice(splitAt + 1), 'b/'),
+  ];
 }
 
 function findClosingQuote(str: string, openIndex: number): number {
   for (let i = openIndex + 1; i < str.length; i++) {
-    if (str[i] === '\\') {
+    const code = str.charCodeAt(i);
+    if (code === 92 /* '\\' */) {
       i++;
       continue;
     }
-    if (str[i] === '"') {
+    if (code === 34 /* '"' */) {
       return i;
     }
   }
   return -1;
+}
+
+function isTrailingWhitespaceOnly(str: string, start: number, end: number): boolean {
+  for (let i = start; i < end; i++) {
+    const c = str.charCodeAt(i);
+    if (c !== 32 && c !== 9 && c !== 13) return false;
+  }
+  return true;
 }
 
 /**
@@ -136,23 +165,26 @@ function findClosingQuote(str: string, openIndex: number): number {
  * into an ordered list of ChangedFile entries.
  */
 export function parseUnifiedDiff(diffText: string): ChangedFile[] {
-  if (!diffText.trim()) {
+  const len = diffText.length;
+  if (len === 0) {
     return [];
   }
 
-  // Split on \n only: a trailing \r belongs to the file content of a CRLF file and must survive in `patch`
-  const lines = diffText.split('\n');
+  // Scan on \n only: a trailing \r belongs to the file content of a CRLF file and must survive in `patch`
   const files: ChangedFile[] = [];
+  let pos = 0;
 
-  let i = 0;
-  while (i < lines.length) {
-    if (!lines[i].startsWith('diff --git ')) {
-      i++;
+  while (pos < len) {
+    const nl = diffText.indexOf('\n', pos);
+    const lineEnd = nl === -1 ? len : nl;
+
+    if (diffText.charCodeAt(pos) !== 100 /* 'd' */ || !diffText.startsWith('diff --git ', pos)) {
+      pos = nl === -1 ? len : nl + 1;
       continue;
     }
 
-    const startLine = i;
-    const header = parseDiffGitHeader(lines[i]);
+    const fileStart = pos;
+    const header = parseDiffGitHeader(diffText.slice(pos, lineEnd));
     let oldPath = header?.[0] ?? '';
     let newPath = header?.[1] ?? '';
     let status: FileStatus = 'modified';
@@ -161,57 +193,65 @@ export function parseUnifiedDiff(diffText: string): ChangedFile[] {
     let isBinary = false;
     let inHunk = false;
 
-    i++;
-    while (i < lines.length && !lines[i].startsWith('diff --git ')) {
-      const line = lines[i];
+    pos = nl === -1 ? len : nl + 1;
+
+    while (pos < len) {
+      const ch = diffText.charCodeAt(pos);
+      if (ch === 100 /* 'd' */ && diffText.startsWith('diff --git ', pos)) {
+        break;
+      }
+
+      const nextNl = diffText.indexOf('\n', pos);
+      const curEnd = nextNl === -1 ? len : nextNl;
 
       if (!inHunk) {
-        if (line.startsWith('new file mode ')) {
+        if (ch === 64 /* '@' */ && diffText.startsWith('@@ ', pos)) {
+          inHunk = true;
+        } else if (ch === 110 /* 'n' */ && diffText.startsWith('new file mode ', pos)) {
           status = 'added';
-        } else if (line.startsWith('deleted file mode ')) {
+        } else if (ch === 100 /* 'd' */ && diffText.startsWith('deleted file mode ', pos)) {
           status = 'deleted';
-        } else if (line.startsWith('rename from ')) {
-          status = 'renamed';
-          oldPath = unquoteGitPath(line.slice('rename from '.length));
-        } else if (line.startsWith('rename to ')) {
-          status = 'renamed';
-          newPath = unquoteGitPath(line.slice('rename to '.length));
-        } else if (line.startsWith('--- ')) {
-          const pathPart = line.slice(4).trim();
+        } else if (ch === 114 /* 'r' */) {
+          if (diffText.startsWith('rename from ', pos)) {
+            status = 'renamed';
+            oldPath = unquoteGitPath(diffText.slice(pos + 12, curEnd));
+          } else if (diffText.startsWith('rename to ', pos)) {
+            status = 'renamed';
+            newPath = unquoteGitPath(diffText.slice(pos + 10, curEnd));
+          }
+        } else if (ch === 45 /* '-' */ && diffText.startsWith('--- ', pos)) {
+          const pathPart = diffText.slice(pos + 4, curEnd).trim();
           if (pathPart === '/dev/null') {
             status = 'added';
           } else {
             oldPath = stripDiffPrefix(pathPart, 'a/');
           }
-        } else if (line.startsWith('+++ ')) {
-          const pathPart = line.slice(4).trim();
+        } else if (ch === 43 /* '+' */ && diffText.startsWith('+++ ', pos)) {
+          const pathPart = diffText.slice(pos + 4, curEnd).trim();
           if (pathPart === '/dev/null') {
             status = 'deleted';
           } else {
             newPath = stripDiffPrefix(pathPart, 'b/');
           }
         } else if (
-          line.startsWith('Binary files ') ||
-          line.trimEnd() === 'GIT binary patch'
+          (ch === 66 /* 'B' */ && diffText.startsWith('Binary files ', pos)) ||
+          (ch === 71 /* 'G' */ &&
+            diffText.startsWith('GIT binary patch', pos) &&
+            isTrailingWhitespaceOnly(diffText, pos + 16, curEnd))
         ) {
           isBinary = true;
-        } else if (line.startsWith('@@ ')) {
-          inHunk = true;
         }
-      } else {
-        if (line.startsWith('@@ ')) {
-          // Next hunk
-        } else if (line.startsWith('+') && !line.startsWith('+++')) {
-          additions++;
-        } else if (line.startsWith('-') && !line.startsWith('---')) {
-          deletions++;
-        }
+      } else if (ch === 43 /* '+' */) {
+        additions++;
+      } else if (ch === 45 /* '-' */) {
+        deletions++;
       }
 
-      i++;
+      pos = nextNl === -1 ? len : nextNl + 1;
     }
 
-    const patch = lines.slice(startLine, i).join('\n');
+    const fileEnd = pos < len ? pos - 1 : len;
+    const patch = diffText.slice(fileStart, fileEnd);
     const displayPath = status === 'deleted' ? oldPath : newPath || oldPath;
 
     files.push({
@@ -237,27 +277,35 @@ export function extractHunkPreview(patch: string): { original: string; modified:
   const originalLines: string[] = [];
   const modifiedLines: string[] = [];
   let inHunk = false;
+  const len = patch.length;
+  let pos = 0;
 
-  for (const line of patch.split(/\r?\n/)) {
-    if (line.startsWith('@@ ')) {
+  while (pos < len) {
+    const nl = patch.indexOf('\n', pos);
+    const rawEnd = nl === -1 ? len : nl;
+    const lineEnd = rawEnd > pos && patch.charCodeAt(rawEnd - 1) === 13 ? rawEnd - 1 : rawEnd;
+    const ch = pos < lineEnd ? patch.charCodeAt(pos) : -1;
+
+    if (ch === 64 /* '@' */ && patch.startsWith('@@ ', pos)) {
       if (inHunk) {
         originalLines.push('');
         modifiedLines.push('');
       }
       inHunk = true;
-      continue;
+    } else if (inHunk) {
+      if (ch === 45 /* '-' */) {
+        originalLines.push(patch.slice(pos + 1, lineEnd));
+      } else if (ch === 43 /* '+' */) {
+        modifiedLines.push(patch.slice(pos + 1, lineEnd));
+      } else if (ch === 32 /* ' ' */) {
+        const content = patch.slice(pos + 1, lineEnd);
+        originalLines.push(content);
+        modifiedLines.push(content);
+      }
     }
-    if (!inHunk) continue;
 
-    if (line.startsWith('-')) {
-      originalLines.push(line.slice(1));
-    } else if (line.startsWith('+')) {
-      modifiedLines.push(line.slice(1));
-    } else if (line.startsWith(' ')) {
-      const content = line.slice(1);
-      originalLines.push(content);
-      modifiedLines.push(content);
-    }
+    if (nl === -1) break;
+    pos = nl + 1;
   }
 
   return {
@@ -271,51 +319,107 @@ export function extractHunkPreview(patch: string): { original: string; modified:
  * Returns null if the patch doesn't match the head text (e.g. the branch moved after the diff was fetched).
  */
 export function reverseApplyPatch(modified: string, patch: string): string | null {
-  const head = modified.split('\n');
-  const headEndsWithNewline = head[head.length - 1] === '';
-  if (headEndsWithNewline) head.pop();
+  const modLen = modified.length;
+  const headEndsWithNewline = modLen === 0 || modified.charCodeAt(modLen - 1) === 10;
+  const headLimit = modLen > 0 && headEndsWithNewline ? modLen - 1 : modLen;
 
-  const patchLines = patch.split('\n');
-  const base: string[] = [];
-  let cursor = 0; // Next unread line in `head`
+  let headPos = 0;
+  let hasMoreHead = modLen > 0;
+  let cursor = 0; // Next unread 0-based line index in `modified`
+
+  const baseChunks: string[] = [];
   let baseEndsWithNewline = true;
   let sawHunk = false;
 
-  let i = 0;
-  while (i < patchLines.length) {
-    const hunk = patchLines[i].match(/^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
-    i++;
+  const patchLen = patch.length;
+  let pPos = 0;
+
+  while (pPos < patchLen) {
+    const pNl = patch.indexOf('\n', pPos);
+    const pEnd = pNl === -1 ? patchLen : pNl;
+    const nextPPos = pNl === -1 ? patchLen : pNl + 1;
+
+    if (patch.charCodeAt(pPos) !== 64 /* '@' */) {
+      pPos = nextPPos;
+      continue;
+    }
+
+    const hunk = HUNK_HEADER_RE.exec(patch.slice(pPos, pEnd));
+    pPos = nextPPos;
     if (!hunk) continue;
     sawHunk = true;
 
-    let baseLeft = Number(hunk[1] ?? 1);
-    let headLeft = Number(hunk[3] ?? 1);
+    let baseLeft = hunk[1] !== undefined ? Number(hunk[1]) : 1;
+    let headLeft = hunk[3] !== undefined ? Number(hunk[3]) : 1;
     // With zero head lines, the header names the line *before* the hunk
     const hunkStart = headLeft === 0 ? Number(hunk[2]) : Number(hunk[2]) - 1;
-    if (hunkStart < cursor || hunkStart > head.length) return null;
-    while (cursor < hunkStart) base.push(head[cursor++]);
+    if (hunkStart < cursor) return null;
+
+    if (cursor < hunkStart) {
+      const skipStart = headPos;
+      while (cursor < hunkStart) {
+        if (!hasMoreHead) return null;
+        const nl = modified.indexOf('\n', headPos);
+        if (nl === -1 || nl >= headLimit) {
+          headPos = modLen;
+          hasMoreHead = false;
+        } else {
+          headPos = nl + 1;
+        }
+        cursor++;
+      }
+      baseChunks.push(modified.slice(skipStart, hasMoreHead ? headPos - 1 : headLimit));
+    }
 
     // Use the header's line counts, so content such as `--- x` is never mistaken for a file header
-    let previousMarker = '';
-    while (i < patchLines.length && (baseLeft > 0 || headLeft > 0 || patchLines[i].startsWith('\\'))) {
-      const marker = patchLines[i][0];
-      // Response.text() drops a leading byte order mark from the file, but the patch keeps it
-      const content = patchLines[i].slice(1).replace(/^\uFEFF/, '');
-      i++;
+    let previousMarker = 0;
+    while (pPos < patchLen && (baseLeft > 0 || headLeft > 0 || patch.charCodeAt(pPos) === 92 /* '\\' */)) {
+      const lineNl = patch.indexOf('\n', pPos);
+      const lineEnd = lineNl === -1 ? patchLen : lineNl;
+      const marker = pPos < lineEnd ? patch.charCodeAt(pPos) : 0;
 
-      if (marker === '\\') {
+      // Response.text() strips a UTF-8 BOM only at file offset 0 (line 0), while the patch keeps it
+      const hasBom = pPos + 1 < lineEnd && patch.charCodeAt(pPos + 1) === 0xfeff;
+      const headContentStart = hasBom && cursor === 0 ? pPos + 2 : pPos + 1;
+      const baseContentStart = hasBom && baseChunks.length === 0 ? pPos + 2 : pPos + 1;
+      pPos = lineNl === -1 ? patchLen : lineNl + 1;
+
+      if (marker === 92 /* '\\' */) {
         // "\ No newline at end of file" describes the line above it
-        if (previousMarker !== '+') baseEndsWithNewline = false;
+        if (previousMarker !== 43 /* '+' */) baseEndsWithNewline = false;
         continue;
       }
-      if (marker !== ' ' && marker !== '+' && marker !== '-') return null;
-      if (marker !== '-') {
-        if (head[cursor] !== content) return null;
+      if (marker !== 32 /* ' ' */ && marker !== 43 /* '+' */ && marker !== 45 /* '-' */) return null;
+
+      if (marker !== 45 /* '-' */) {
+        if (!hasMoreHead) return null;
+        const headContentLen = lineEnd > headContentStart ? lineEnd - headContentStart : 0;
+        const hNl = modified.indexOf('\n', headPos);
+        const hEnd = hNl === -1 || hNl >= headLimit ? headLimit : hNl;
+        if (hEnd - headPos !== headContentLen) return null;
+        if (headContentLen > 0) {
+          const headContent = patch.slice(headContentStart, lineEnd);
+          if (!modified.startsWith(headContent, headPos)) return null;
+          if (marker !== 43 /* '+' */) {
+            baseChunks.push(
+              baseContentStart === headContentStart ? headContent : patch.slice(baseContentStart, lineEnd)
+            );
+            baseLeft--;
+          }
+        } else if (marker !== 43 /* '+' */) {
+          baseChunks.push(lineEnd > baseContentStart ? patch.slice(baseContentStart, lineEnd) : '');
+          baseLeft--;
+        }
+        if (hNl === -1 || hNl >= headLimit) {
+          headPos = modLen;
+          hasMoreHead = false;
+        } else {
+          headPos = hNl + 1;
+        }
         cursor++;
         headLeft--;
-      }
-      if (marker !== '+') {
-        base.push(content);
+      } else {
+        baseChunks.push(lineEnd > baseContentStart ? patch.slice(baseContentStart, lineEnd) : '');
         baseLeft--;
       }
       previousMarker = marker;
@@ -324,11 +428,13 @@ export function reverseApplyPatch(modified: string, patch: string): string | nul
   }
 
   // Lines after the last hunk are unchanged, and so is how the file ends
-  if (cursor < head.length || !sawHunk) {
+  if (hasMoreHead || !sawHunk) {
     baseEndsWithNewline = headEndsWithNewline;
-    while (cursor < head.length) base.push(head[cursor++]);
+    if (hasMoreHead) {
+      baseChunks.push(modified.slice(headPos, headLimit));
+    }
   }
 
-  if (base.length === 0) return '';
-  return base.join('\n') + (baseEndsWithNewline ? '\n' : '');
+  if (baseChunks.length === 0) return '';
+  return baseChunks.join('\n') + (baseEndsWithNewline ? '\n' : '');
 }
