@@ -1,7 +1,7 @@
 {
-  "name": "gh-vscode-diff",
-  "version": "1.0.1",
-  "description": "One-click VS Code (Monaco) diff viewer for GitHub Pull Requests, Commits, and Comparisons — no access token required.",
+  "name": "diffman",
+  "version": "1.0.2",
+  "description": "Diffman: full-file diffs for GitHub pull requests, commits and comparisons. No access token needed.",
   "license": "MIT",
   "private": true,
   "type": "module",

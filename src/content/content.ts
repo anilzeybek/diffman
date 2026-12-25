@@ -53,12 +53,12 @@ function createButton(floating: boolean): HTMLButtonElement {
   if (floating) {
     btn.classList.add('gh-vscode-diff-floating');
   }
-  btn.title = 'Open full-file VS Code diff in a new tab';
+  btn.title = 'Open the full-file diff in Diffman';
   btn.innerHTML = `
     <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
       <path d="M2 2.5A1.5 1.5 0 0 1 3.5 1h9A1.5 1.5 0 0 1 14 2.5v11a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 13.5v-11Zm1.5 0v11h4v-11h-4Zm5.5 0v11h3.5v-11H9Z"/>
     </svg>
-    <span>VS Code Diff</span>
+    <span>Diffman</span>
   `;
   btn.addEventListener('click', (e) => {
     e.preventDefault();

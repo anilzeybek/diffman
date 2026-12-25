@@ -28,7 +28,7 @@ chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
       id: CONTEXT_MENU_ID,
-      title: 'Open in VS Code Diff',
+      title: 'Open in Diffman',
       contexts: ['link'],
       targetUrlPatterns: [
         'https://github.com/*/*/pull/*',

@@ -26,16 +26,16 @@ jobs:
       - run: npm run build
 
       - name: Package extension zip
-        run: cd dist && zip -r ../gh-vscode-diff.zip .
+        run: cd dist && zip -r ../diffman.zip .
 
       - uses: actions/upload-artifact@v4
         with:
-          name: gh-vscode-diff
-          path: gh-vscode-diff.zip
+          name: diffman
+          path: diffman.zip
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: gh-vscode-diff.zip
+          files: diffman.zip
           generate_release_notes: true

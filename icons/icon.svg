@@ -1,0 +1,20 @@
+<svg width="128" height="128" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <clipPath id="shift-clip">
+      <rect x="10" y="10" width="108" height="108" rx="26"/>
+    </clipPath>
+    <linearGradient id="shift-moss" x1="10" y1="10" x2="76" y2="118" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4F7A3A"/>
+      <stop offset="100%" stop-color="#3B612A"/>
+    </linearGradient>
+    <linearGradient id="shift-sage" x1="52" y1="10" x2="118" y2="118" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#78AB58"/>
+      <stop offset="100%" stop-color="#5E8E42"/>
+    </linearGradient>
+  </defs>
+  <g clip-path="url(#shift-clip)">
+    <polygon fill="url(#shift-moss)" points="10,10 48,10 48,64 80,64 80,118 10,118"/>
+    <polygon fill="url(#shift-sage)" points="48,10 118,10 118,118 80,118 80,64 48,64"/>
+    <path d="M48 10 L48 64 L80 64 L80 118" fill="none" stroke="#F7F8F0" stroke-width="16" stroke-linejoin="miter"/>
+  </g>
+</svg>

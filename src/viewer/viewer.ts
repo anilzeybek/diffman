@@ -113,9 +113,9 @@ class DiffViewerApp {
     if (!sourceUrl) {
       this.showSingleShell();
       this.showEmptyState(
-        'Open a GitHub Pull Request, Commit, or Compare page and click "VS Code Diff" (or the extension icon).'
+        'Open a GitHub Pull Request, Commit, or Compare page and click "Diffman" (or the extension icon).'
       );
-      this.prTitleEl.textContent = 'GitHub VS Code Diff';
+      this.prTitleEl.textContent = 'Diffman';
       this.githubLinkEl.style.display = 'none';
       return;
     }
@@ -820,7 +820,7 @@ class DiffViewerApp {
   }
 
   private renderHeader(session: DiffSession): void {
-    document.title = `${session.title} — VS Code Diff`;
+    document.title = `${session.title} — Diffman`;
     this.prTitleEl.textContent = session.title;
     const shaInfo =
       session.baseSha && session.headSha

@@ -1,15 +1,16 @@
 {
   "manifest_version": 3,
-  "name": "GitHub VS Code Diff",
-  "version": "1.0.1",
-  "description": "One-click full-file VS Code (Monaco) diff viewer for GitHub Pull Requests, Commits, and Comparisons. Uses your active GitHub session — no access token required.",
+  "name": "Diffman: full-file diffs for GitHub",
+  "short_name": "Diffman",
+  "version": "1.0.2",
+  "description": "Read GitHub pull requests, commits and comparisons as full-file, word-level diffs in the Monaco editor. No access token needed.",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
     "128": "icons/icon128.png"
   },
   "action": {
-    "default_title": "Open in VS Code Diff",
+    "default_title": "Open in Diffman",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",
@@ -18,8 +19,7 @@
   },
   "permissions": [
     "storage",
-    "contextMenus",
-    "activeTab"
+    "contextMenus"
   ],
   "host_permissions": [
     "https://github.com/*",
