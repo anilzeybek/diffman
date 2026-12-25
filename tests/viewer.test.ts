@@ -19,6 +19,9 @@ vi.mock('../src/viewer/monacoSetup', () => {
     revealLineInCenter() {},
   });
   return {
+    DARK_THEME: 'dark',
+    LIGHT_THEME: 'light',
+    loadEditorFont: async () => {},
     monaco: {
       editor: {
         setTheme() {},
@@ -51,19 +54,34 @@ const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms));
 const host = () => document.getElementById('stacked-host')!;
 const position = () =>
   `${document.querySelector<HTMLElement>('.file-item.active')?.dataset.filepath} ` +
-  document.getElementById('change-counter')!.textContent;
+  document.getElementById('change-counter')!.textContent!.replace(/^Change (\d+) of (\d+)$/, '$1 / $2');
 const pendingCards = () => document.querySelectorAll('.stacked-placeholder:not(.hidden)').length;
 
 function press(key: string, target: EventTarget = document.body, init: KeyboardEventInit = {}): void {
   target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }));
 }
 
+/** Heights of cards that differ from CARD_HEIGHT, by index. */
+let cardHeights: Record<number, number> = {};
+let resizeCallbacks: (() => void)[] = [];
+
+/** Grow a card, as happens when its file loads. */
+function resizeCard(index: number, height: number): void {
+  cardHeights[index] = height;
+  resizeCallbacks.forEach((callback) => callback());
+}
+
+const cardTop = (index: number) =>
+  document.querySelectorAll('.stacked-card')[index].getBoundingClientRect().top;
+
 /** Lay cards out in a column and clamp scrolling, as the browser would. */
 function stubLayout(): void {
   const cards = () => [...document.querySelectorAll<HTMLElement>('.stacked-card')];
+  const heightOf = (i: number) => cardHeights[i] ?? CARD_HEIGHT;
+  const topOf = (i: number) => Array.from({ length: i }, (_, n) => heightOf(n)).reduce((sum, h) => sum + h, 0);
   let top = 0;
   const scrollTo = (y: number) => {
-    const max = Math.max(0, cards().length * CARD_HEIGHT - HOST_HEIGHT);
+    const max = Math.max(0, topOf(cards().length) - HOST_HEIGHT);
     top = Math.min(max, Math.max(0, y));
     host().dispatchEvent(new Event('scroll'));
   };
@@ -71,16 +89,16 @@ function stubLayout(): void {
 
   vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
     const i = cards().indexOf(this);
-    return i === -1 ? rect(0, HOST_HEIGHT) : rect(i * CARD_HEIGHT - top, CARD_HEIGHT);
+    return i === -1 ? rect(0, HOST_HEIGHT) : rect(topOf(i) - top, heightOf(i));
   });
   vi.spyOn(HTMLElement.prototype, 'offsetTop', 'get').mockImplementation(function (this: HTMLElement) {
-    return Math.max(0, cards().indexOf(this)) * CARD_HEIGHT;
+    return topOf(Math.max(0, cards().indexOf(this)));
   });
   vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(HOST_HEIGHT);
   vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(800);
   HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) {
     const i = cards().indexOf(this);
-    if (i !== -1) scrollTo(i * CARD_HEIGHT);
+    if (i !== -1) scrollTo(topOf(i));
   };
   host().scrollTo = ((opts: ScrollToOptions) => scrollTo(opts.top ?? 0)) as typeof HTMLElement.prototype.scrollTo;
 }
@@ -88,7 +106,7 @@ function stubLayout(): void {
 /** Answer file requests only when released, so tests control when loads finish. */
 let releaseFiles: () => void;
 
-async function openViewer(fileCount: number, holdFiles = false): Promise<void> {
+async function openViewer(fileCount: number, holdFiles = false, startFile?: string): Promise<void> {
   const diff = Array.from({ length: fileCount }, (_, i) =>
     [`diff --git a/f${i} b/f${i}`, `--- a/f${i}`, `+++ b/f${i}`, '@@ -1 +1 @@', '-a', '+b'].join('\n')
   ).join('\n');
@@ -117,12 +135,21 @@ async function openViewer(fileCount: number, holdFiles = false): Promise<void> {
       disconnect() {}
     }
   );
-  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      constructor(callback: () => void) {
+        resizeCallbacks.push(callback);
+      }
+      observe() {}
+      disconnect() {}
+    }
+  );
 
   // Only the markup: the page's own stylesheet and script tags would try to load from disk
   document.body.innerHTML = viewerHtml.slice(viewerHtml.indexOf('<div id="app">'), viewerHtml.indexOf('<script'));
   stubLayout();
-  window.history.replaceState(null, '', '/?url=' + encodeURIComponent('https://github.com/o/r/pull/1'));
+  window.history.replaceState(null, '', '/?url=' + encodeURIComponent('https://github.com/o/r/pull/1') + (startFile ? `&file=${startFile}` : ''));
 
   vi.resetModules();
   await import('../src/viewer/viewer');
@@ -135,6 +162,8 @@ async function openViewer(fileCount: number, holdFiles = false): Promise<void> {
 let listeners: Parameters<typeof window.removeEventListener>[];
 beforeEach(() => {
   localStorage.clear();
+  cardHeights = {};
+  resizeCallbacks = [];
   listeners = [];
   const add = window.addEventListener.bind(window);
   vi.spyOn(window, 'addEventListener').mockImplementation(((...args: Parameters<typeof add>) => {
@@ -192,12 +221,12 @@ describe('F7 in stacked view', () => {
 describe('single-key shortcuts', () => {
   it('work after clicking a Viewed checkbox, but not while typing in the filter', async () => {
     await openViewer(2);
-    const split = document.getElementById('btn-side-by-side')!;
-    expect(split.textContent!.trim()).toBe('Split');
-    press('s', document.querySelector('.file-check')!);
-    expect(split.textContent).toBe('Inline');
+    const layout = () => document.querySelector('.segmented [aria-pressed="true"]')!.textContent;
+    expect(layout()).toBe('Split');
+    press('s', document.querySelector('.stacked-card .viewed-label input')!);
+    expect(layout()).toBe('Inline');
     press('s', document.getElementById('file-filter')!);
-    expect(split.textContent).toBe('Inline');
+    expect(layout()).toBe('Inline');
   });
 });
 
@@ -212,5 +241,67 @@ describe('stacked loading', () => {
 
     releaseFiles();
     await vi.waitFor(() => expect(pendingCards()).toBe(0));
+  });
+});
+
+describe('View menu', () => {
+  const menu = () => document.getElementById('view-menu')!;
+  const isOpen = () => !menu().classList.contains('hidden');
+  const open = () => document.getElementById('btn-view-menu')!.click();
+
+  it('closes on Escape and on a click elsewhere, but not on a click inside', async () => {
+    await openViewer(1);
+    open();
+    menu().dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    expect(isOpen()).toBe(true);
+    press('Escape');
+    expect(isOpen()).toBe(false);
+
+    open();
+    host().dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    expect(isOpen()).toBe(false);
+  });
+
+  it('shows which options are on, also when a shortcut changes them', async () => {
+    await openViewer(1);
+    const wrap = document.getElementById('btn-word-wrap')!;
+    expect(wrap.getAttribute('aria-pressed')).toBe('true');
+    press('w');
+    expect(wrap.getAttribute('aria-pressed')).toBe('false');
+  });
+});
+
+describe('viewed files', () => {
+  it('count toward the progress and are ticked in the file list', async () => {
+    await openViewer(4);
+    press('v');
+    expect(document.getElementById('viewed-progress-text')!.textContent).toBe('1 of 4 viewed');
+    expect(document.querySelectorAll('.file-item.viewed .file-tick')).toHaveLength(1);
+    expect(document.querySelector('.stacked-card')!.classList.contains('collapsed-card')).toBe(true);
+  });
+});
+
+describe('scroll position while files load', () => {
+  it('keeps the requested file in place when files above it grow', async () => {
+    await openViewer(8, false, 'f4');
+    expect(cardTop(4)).toBe(0);
+    resizeCard(1, 1500);
+    expect(cardTop(4)).toBe(0);
+    expect(position()).toBe('f4 1 / 3');
+  });
+
+  it('keeps a file picked in the list in place', async () => {
+    await openViewer(8);
+    document.querySelector<HTMLElement>('.file-item[data-filepath="f3"]')!.click();
+    resizeCard(0, 900);
+    expect(cardTop(3)).toBe(0);
+  });
+
+  it('leaves the position alone once the user has scrolled', async () => {
+    await openViewer(8, false, 'f4');
+    host().dispatchEvent(new Event('wheel', { bubbles: true }));
+    host().scrollTo({ top: 100 });
+    resizeCard(7, 1500);
+    expect(cardTop(0)).toBe(-100);
   });
 });

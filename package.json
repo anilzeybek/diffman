@@ -1,6 +1,6 @@
 {
   "name": "diffman",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "description": "Diffman: full-file diffs for GitHub pull requests, commits and comparisons. No access token needed.",
   "license": "MIT",
   "private": true,
@@ -15,6 +15,8 @@
     "monaco-editor": "^0.58.0"
   },
   "devDependencies": {
+    "@fontsource-variable/geist": "^5.3.1",
+    "@fontsource-variable/geist-mono": "^5.3.1",
     "@types/chrome": "^0.3.10",
     "esbuild": "^0.28.2",
     "happy-dom": "^21.0.4",

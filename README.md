@@ -12,7 +12,7 @@ Diffman loads **only** Monaco's standalone `DiffEditor` (using VS Code's `advanc
 ## Features
 - **VS Code's `advanced` diff algorithm** — accurate word/phrase intraline highlights across multi-line edits and rewritten prose, plus moved-block detection and syntax highlighting for 75+ languages.
 - **Stacked & Single File views (`T`)** — scroll continuously through all changed files in a PR (auto-sized Monaco editors, lazy-loaded as you scroll, sticky file headers, Viewed collapse), or focus a single file.
-- **Collapsible unchanged regions + full-file expansion (`U`)** — shows changed regions by default with VS Code's clickable `N hidden lines` bars so you can expand any section on demand, or toggle **Full File** globally or per file.
+- **Collapsible unchanged regions + full-file expansion (`U`)** — shows changed regions by default with VS Code's clickable `N hidden lines` bars so you can expand any section on demand, or show the full file globally or per file.
 - **Zero access tokens** — works on both public and private repos using your existing logged-in GitHub browser session (read-only, no PATs, no OAuth apps, no third-party servers).
 - **Works across GitHub diff pages** — Pull Requests (`/pull/N`, `/pull/N/files`, `/pull/N/changes`, `/pull/N/commits/<sha>`), Commits (`/commit/<sha>`), and Comparisons (`/compare/a...b`).
 
@@ -44,8 +44,8 @@ Open any GitHub Pull Request, Commit, or Compare page and do any of the followin
 | `F7` / `Shift+F7` | Jump to next / previous change |
 | `[` / `]` | Jump to previous / next file |
 | `/` | Filter files in sidebar |
-| `T` | Toggle **Stacked** / **Single** file view |
-| `U` | Toggle **Hide Unchanged** (VS Code hidden-line bars) / **Full File** |
+| `T` | Toggle **One file at a time** / all files stacked |
+| `U` | Toggle **Hide unchanged lines** (VS Code hidden-line bars) / full files |
 | `S` | Toggle **Split** / **Inline** diff |
 | `W` | Toggle word wrap |
 | `B` | Toggle file sidebar |

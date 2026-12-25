@@ -4,83 +4,97 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Diffman</title>
+  <link rel="icon" href="./icons/icon48.png" />
   <link rel="stylesheet" href="./viewer.css" />
 </head>
 <body data-theme="vs-dark">
   <div id="app">
     <header class="topbar">
-      <div class="topbar-left">
-        <button id="toggle-sidebar" class="icon-btn" title="Toggle file sidebar (B)">☰</button>
-        <div class="title-block">
-          <div class="title-row">
-            <span id="pr-title" class="pr-title">Loading…</span>
-            <a id="github-link" class="gh-link" target="_blank" rel="noopener noreferrer" title="Open on GitHub">GitHub ↗</a>
-          </div>
-          <div id="pr-subtitle" class="pr-subtitle"></div>
+      <img class="logo" src="./icons/icon48.png" alt="" width="28" height="28" />
+      <div class="title-block">
+        <h1 id="pr-title" class="pr-title">Loading…</h1>
+        <div class="subtitle-row">
+          <span id="pr-subtitle" class="pr-subtitle"></span>
+          <a id="github-link" class="gh-link" target="_blank" rel="noopener noreferrer">Open on GitHub</a>
         </div>
       </div>
 
-      <div class="topbar-controls">
-        <div class="btn-group">
-          <button id="btn-prev-change" class="tool-btn" title="Previous change (Shift+F7)">↑ Prev</button>
-          <span id="change-counter" class="counter-pill">–</span>
-          <button id="btn-next-change" class="tool-btn" title="Next change (F7)">↓ Next</button>
+      <div id="viewed-progress" class="viewed-progress hidden">
+        <div class="progress-track"><div id="viewed-progress-bar" class="progress-bar"></div></div>
+        <span id="viewed-progress-text"></span>
+      </div>
+
+      <div class="segmented" role="group" aria-label="Diff layout" title="Switch layout (S)">
+        <button id="btn-split" type="button">Split</button>
+        <button id="btn-inline" type="button">Inline</button>
+      </div>
+
+      <div id="view-menu-root" class="menu-root">
+        <button id="btn-view-menu" class="menu-trigger" type="button" aria-expanded="false" aria-controls="view-menu">
+          View
+          <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" /></svg>
+        </button>
+        <div id="view-menu" class="menu hidden">
+          <button id="btn-full-file" class="menu-item" type="button">
+            <svg class="tick" width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M2.5 7.5 5.5 10.5 11.5 3.5" /></svg>
+            <span>Hide unchanged lines</span><kbd>U</kbd>
+          </button>
+          <button id="btn-view-mode" class="menu-item" type="button">
+            <svg class="tick" width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M2.5 7.5 5.5 10.5 11.5 3.5" /></svg>
+            <span>One file at a time</span><kbd>T</kbd>
+          </button>
+          <button id="btn-word-wrap" class="menu-item" type="button">
+            <svg class="tick" width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M2.5 7.5 5.5 10.5 11.5 3.5" /></svg>
+            <span>Wrap long lines</span><kbd>W</kbd>
+          </button>
+          <button id="btn-whitespace" class="menu-item" type="button" title="Ignore leading and trailing whitespace">
+            <svg class="tick" width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M2.5 7.5 5.5 10.5 11.5 3.5" /></svg>
+            <span>Ignore whitespace</span>
+          </button>
+          <button id="toggle-sidebar" class="menu-item" type="button">
+            <svg class="tick" width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M2.5 7.5 5.5 10.5 11.5 3.5" /></svg>
+            <span>Show file list</span><kbd>B</kbd>
+          </button>
+          <button id="btn-theme" class="menu-item" type="button">
+            <svg class="tick" width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M2.5 7.5 5.5 10.5 11.5 3.5" /></svg>
+            <span>Light theme</span>
+          </button>
         </div>
-
-        <div class="divider"></div>
-
-        <button id="btn-view-mode" class="tool-btn active" title="Toggle Stacked (all files) vs Single file view (T)">
-          Stacked
-        </button>
-        <button id="btn-full-file" class="tool-btn active" title="Collapse unchanged regions (click hidden-line bars to expand, or toggle full file) — U">
-          Hide Unchanged
-        </button>
-        <button id="btn-side-by-side" class="tool-btn active" title="Toggle Split / Inline view (S)">
-          Split
-        </button>
-        <button id="btn-word-wrap" class="tool-btn active" title="Toggle Word Wrap (W)">
-          Wrap
-        </button>
-        <button id="btn-whitespace" class="tool-btn" title="Ignore leading/trailing whitespace">
-          Ignore WS
-        </button>
-        <button id="btn-theme" class="tool-btn" title="Switch Dark / Light theme">
-          Dark
-        </button>
       </div>
     </header>
 
     <div class="workspace">
-      <aside id="sidebar" class="sidebar">
+      <nav id="sidebar" class="sidebar" aria-label="Changed files">
         <div class="sidebar-header">
           <input
             id="file-filter"
             type="search"
-            placeholder="Filter files… (/)"
+            aria-label="Filter files"
+            placeholder="Filter files"
+            title="Filter files (/)"
             autocomplete="off"
             spellcheck="false"
           />
           <div id="file-summary" class="file-summary"></div>
         </div>
-        <div id="file-list" class="file-list" role="listbox" aria-label="Changed files"></div>
-      </aside>
+        <div id="file-list" class="file-list"></div>
+      </nav>
 
-      <div id="resizer" class="resizer" title="Drag to resize sidebar"></div>
+      <div id="resizer" class="resizer" title="Drag to resize the file list"></div>
 
       <main class="editor-pane">
-        <div id="file-bar" class="file-bar">
-          <div class="file-bar-left">
-            <span id="active-status" class="status-badge"></span>
-            <span id="active-filepath" class="active-filepath">Select a file</span>
-            <span id="active-stats" class="active-stats"></span>
+        <div id="file-bar" class="file-header">
+          <div class="file-header-left">
+            <span id="active-filepath" class="file-path">Select a file</span>
+            <span id="active-stats" class="file-stats"></span>
           </div>
-          <div class="file-bar-right">
+          <div class="file-header-right">
+            <button id="btn-prev-file" class="quiet-btn" type="button" title="Previous file ([)">Previous file</button>
+            <button id="btn-next-file" class="quiet-btn" type="button" title="Next file (])">Next file</button>
             <label class="viewed-label" title="Mark this file as viewed (V)">
               <input id="active-viewed" type="checkbox" />
               <span>Viewed</span>
             </label>
-            <button id="btn-prev-file" class="tool-btn compact" title="Previous file ([)">← Prev File</button>
-            <button id="btn-next-file" class="tool-btn compact" title="Next file (])">Next File →</button>
           </div>
         </div>
 
@@ -91,6 +105,16 @@
         </div>
 
         <div id="stacked-host" class="stacked-host hidden"></div>
+
+        <div id="change-nav" class="change-nav hidden" role="group" aria-label="Changes in this file">
+          <button id="btn-prev-change" type="button" aria-label="Previous change" title="Previous change (Shift+F7)">
+            <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M7 12V2.5M3 6.5 7 2.5 11 6.5" /></svg>
+          </button>
+          <span id="change-counter" class="change-counter"></span>
+          <button id="btn-next-change" type="button" aria-label="Next change" title="Next change (F7)">
+            <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M7 2V11.5M3 7.5 7 11.5 11 7.5" /></svg>
+          </button>
+        </div>
       </main>
     </div>
   </div>

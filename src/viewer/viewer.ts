@@ -9,11 +9,14 @@ import {
 } from '../shared/types';
 import { parseGitHubUrl } from '../shared/urlParser';
 import { LoadQueue } from './loadQueue';
-import { monaco } from './monacoSetup';
+import { DARK_THEME, LIGHT_THEME, loadEditorFont, monaco } from './monacoSetup';
 import './viewer.css';
 
 const SETTINGS_KEY = 'gh_vscode_diff_settings_v2';
 const MAX_CONCURRENT_STACKED_LOADS = 3;
+const CHEVRON = '<svg width="12" height="12" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" /></svg>';
+const TICK =
+  '<svg class="file-tick" width="14" height="14" viewBox="0 0 14 14" role="img" aria-label="Viewed"><path d="M2.5 7.5 5.5 10.5 11.5 3.5" /></svg>';
 const SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ']);
 
 interface StackedCardState {
@@ -23,6 +26,7 @@ interface StackedCardState {
   noticeEl: HTMLElement;
   placeholderEl: HTMLElement;
   mountEl: HTMLElement;
+  toggleEl: HTMLButtonElement;
   viewedCheckbox: HTMLInputElement;
   fullFileBtn: HTMLButtonElement;
   collapsed: boolean;
@@ -61,10 +65,13 @@ class DiffViewerApp {
   );
   private stackedSessionToken = 0;
   /**
-   * True after we scroll to a file or change ourselves, until the user scrolls. While set, scroll position
-   * doesn't pick the active file: the target may not be topmost (e.g. the last file can't scroll that far).
+   * Where we last scrolled to (a file or change), until the user scrolls. While set:
+   * - files changing height as they load don't move it, so it is computed afresh each time;
+   * - scroll position doesn't pick the active file, since the target may not be topmost (e.g. the last file
+   *   can't scroll that far).
    */
-  private activeFilePinned = false;
+  private pinnedScrollTop: (() => number) | null = null;
+  private stackedCardResizeObserver: ResizeObserver | null = null;
 
   // DOM refs
   private readonly prTitleEl = document.getElementById('pr-title')!;
@@ -76,7 +83,6 @@ class DiffViewerApp {
   private readonly fileSummaryEl = document.getElementById('file-summary')!;
   private readonly fileListEl = document.getElementById('file-list')!;
   private readonly fileBarEl = document.getElementById('file-bar')!;
-  private readonly activeStatusEl = document.getElementById('active-status')!;
   private readonly activeFilepathEl = document.getElementById('active-filepath')!;
   private readonly activeStatsEl = document.getElementById('active-stats')!;
   private readonly activeViewedEl = document.getElementById('active-viewed') as HTMLInputElement;
@@ -84,14 +90,22 @@ class DiffViewerApp {
   private readonly editorHostEl = document.getElementById('editor-host')!;
   private readonly stackedHostEl = document.getElementById('stacked-host')!;
   private readonly emptyStateEl = document.getElementById('empty-state')!;
+  private readonly changeNavEl = document.getElementById('change-nav')!;
   private readonly changeCounterEl = document.getElementById('change-counter')!;
+  private readonly progressEl = document.getElementById('viewed-progress')!;
+  private readonly progressBarEl = document.getElementById('viewed-progress-bar')!;
+  private readonly progressTextEl = document.getElementById('viewed-progress-text')!;
+  private readonly menuRootEl = document.getElementById('view-menu-root')!;
+  private readonly menuEl = document.getElementById('view-menu')!;
 
+  private readonly btnViewMenu = document.getElementById('btn-view-menu') as HTMLButtonElement;
   private readonly btnToggleSidebar = document.getElementById('toggle-sidebar') as HTMLButtonElement;
   private readonly btnPrevChange = document.getElementById('btn-prev-change') as HTMLButtonElement;
   private readonly btnNextChange = document.getElementById('btn-next-change') as HTMLButtonElement;
   private readonly btnViewMode = document.getElementById('btn-view-mode') as HTMLButtonElement;
   private readonly btnFullFile = document.getElementById('btn-full-file') as HTMLButtonElement;
-  private readonly btnSideBySide = document.getElementById('btn-side-by-side') as HTMLButtonElement;
+  private readonly btnSplit = document.getElementById('btn-split') as HTMLButtonElement;
+  private readonly btnInline = document.getElementById('btn-inline') as HTMLButtonElement;
   private readonly btnWordWrap = document.getElementById('btn-word-wrap') as HTMLButtonElement;
   private readonly btnWhitespace = document.getElementById('btn-whitespace') as HTMLButtonElement;
   private readonly btnTheme = document.getElementById('btn-theme') as HTMLButtonElement;
@@ -101,9 +115,12 @@ class DiffViewerApp {
   async init(): Promise<void> {
     await this.loadSettings();
     this.applyTheme();
+    // Narrow windows need the width for code; the View menu or B brings the list back
+    if (window.innerWidth <= 860) this.sidebarEl.classList.add('collapsed');
     this.syncToolbarButtons();
     this.bindEvents();
     this.initSidebarResizer();
+    await loadEditorFont();
     this.createSingleDiffEditor();
 
     const params = new URLSearchParams(window.location.search);
@@ -195,6 +212,26 @@ class DiffViewerApp {
   // Single-File Monaco Diff Editor
   // ---------------------------------------------------------------------------
 
+  /** Side by side, position already tells old from new; inline needs the +/- signs, and room for them. */
+  private indicatorOptions(): monaco.editor.IDiffEditorOptions {
+    const inline = !this.settings.renderSideBySide;
+    return { renderIndicators: inline, lineDecorationsWidth: inline ? 26 : 14 };
+  }
+
+  /** Options that give both views the same look. */
+  private editorLook(): monaco.editor.IStandaloneDiffEditorConstructionOptions {
+    return {
+      fontFamily: "'Geist Mono Variable', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+      fontSize: this.settings.fontSize,
+      lineHeight: 21,
+      ...this.indicatorOptions(),
+      renderMarginRevertIcon: false,
+      renderLineHighlight: 'none',
+      scrollBeyondLastLine: false,
+      guides: { indentation: false },
+    };
+  }
+
   private createSingleDiffEditor(): void {
     this.diffEditor = monaco.editor.createDiffEditor(this.editorHostEl, {
       theme: this.monacoThemeName(),
@@ -215,12 +252,11 @@ class DiffViewerApp {
       experimental: {
         showMoves: this.settings.showMoves,
       },
-      renderIndicators: true,
-      renderMarginRevertIcon: false,
-      scrollBeyondLastLine: false,
+      ...this.editorLook(),
       minimap: { enabled: this.settings.minimap },
-      fontSize: this.settings.fontSize,
       stickyScroll: { enabled: true },
+      // Room to scroll the last lines clear of the floating change navigator
+      padding: { bottom: 80 },
       useInlineViewWhenSpaceIsLimited: false,
     });
 
@@ -244,15 +280,9 @@ class DiffViewerApp {
     this.activeFile = file;
     this.currentChangeIndex = 0;
 
-    this.activeStatusEl.className = `status-badge ${file.status}`;
-    this.activeStatusEl.textContent = statusLetter(file.status);
-    this.activeFilepathEl.textContent =
-      file.status === 'renamed' && file.oldPath !== file.newPath
-        ? `${file.oldPath} → ${file.newPath}`
-        : file.displayPath;
-    this.activeStatsEl.innerHTML = file.isBinary
-      ? '<span>Binary</span>'
-      : `<span class="stat-add">+${file.additions}</span><span class="stat-del">-${file.deletions}</span>`;
+    renderFilePath(this.activeFilepathEl, file);
+    renderFileStats(this.activeStatsEl, file);
+    this.editorHostEl.classList.toggle('whole-file', isWholeFileChange(file));
     this.activeViewedEl.checked = this.viewedPaths.has(file.displayPath);
 
     this.renderFileList();
@@ -338,6 +368,9 @@ class DiffViewerApp {
       }
     );
 
+    // Runs before paint, so the pinned file doesn't visibly jump when files above it load
+    this.stackedCardResizeObserver = new ResizeObserver(() => this.scrollToPinned('instant'));
+
     const visiblePaths = new Set(this.filteredFiles.map((f) => f.displayPath));
 
     for (const file of this.session.files) {
@@ -348,6 +381,7 @@ class DiffViewerApp {
       this.stackedCards.set(file.displayPath, card);
       this.stackedHostEl.appendChild(card.cardEl);
       this.stackedObserver.observe(card.cardEl);
+      this.stackedCardResizeObserver.observe(card.cardEl);
     }
 
     // Relayout all mounted stacked editors whenever container width changes (window or sidebar resize)
@@ -371,10 +405,8 @@ class DiffViewerApp {
           this.enqueueStackedCardLoad(card, token, true);
         }
         if (focusFile && focusFile !== this.session.files[0]) {
-          this.activeFilePinned = true;
-          requestAnimationFrame(() => {
-            card.cardEl.scrollIntoView({ block: 'start' });
-          });
+          this.pinnedScrollTop = () => card.cardEl.offsetTop;
+          requestAnimationFrame(() => this.scrollToPinned('instant'));
         }
       }
     }
@@ -390,39 +422,30 @@ class DiffViewerApp {
     }
 
     const headerEl = document.createElement('div');
-    headerEl.className = 'stacked-card-header';
+    headerEl.className = 'file-header';
 
-    const leftEl = document.createElement('div');
-    leftEl.className = 'stacked-card-left';
-    leftEl.title = 'Click to collapse or expand this file';
+    const leftEl = document.createElement('button');
+    leftEl.type = 'button';
+    leftEl.className = 'file-header-left';
+    leftEl.title = 'Show or hide this file';
+    leftEl.setAttribute('aria-expanded', String(!isViewed));
 
     const chevron = document.createElement('span');
-    chevron.className = 'stacked-chevron';
-    chevron.textContent = '▾';
-
-    const badge = document.createElement('span');
-    badge.className = `status-badge ${file.status}`;
-    badge.textContent = statusLetter(file.status);
-    badge.title = file.status;
+    chevron.className = 'file-chevron';
+    chevron.innerHTML = CHEVRON;
 
     const pathEl = document.createElement('span');
-    pathEl.className = 'active-filepath';
-    pathEl.textContent =
-      file.status === 'renamed' && file.oldPath !== file.newPath
-        ? `${file.oldPath} → ${file.newPath}`
-        : file.displayPath;
-    pathEl.title = file.displayPath;
+    pathEl.className = 'file-path';
+    renderFilePath(pathEl, file);
 
     const statsEl = document.createElement('span');
-    statsEl.className = 'active-stats';
-    statsEl.innerHTML = file.isBinary
-      ? '<span>Binary</span>'
-      : `<span class="stat-add">+${file.additions}</span><span class="stat-del">-${file.deletions}</span>`;
+    statsEl.className = 'file-stats';
+    renderFileStats(statsEl, file);
 
-    leftEl.append(chevron, badge, pathEl, statsEl);
+    leftEl.append(chevron, pathEl, statsEl);
 
     const rightEl = document.createElement('div');
-    rightEl.className = 'stacked-card-right';
+    rightEl.className = 'file-header-right';
 
     const viewedLabel = document.createElement('label');
     viewedLabel.className = 'viewed-label';
@@ -436,17 +459,17 @@ class DiffViewerApp {
 
     const fullFileBtn = document.createElement('button');
     fullFileBtn.type = 'button';
-    fullFileBtn.className = 'tool-btn compact';
-    fullFileBtn.textContent = this.settings.hideUnchangedRegions ? 'Full File' : 'Hide Unchanged';
-    fullFileBtn.title = 'Toggle full file vs collapsed unchanged regions for this file';
+    fullFileBtn.className = 'quiet-btn card-action';
+    fullFileBtn.textContent = this.settings.hideUnchangedRegions ? 'Show full file' : 'Hide unchanged';
+    fullFileBtn.title = 'Show or hide unchanged lines in this file';
 
     const focusBtn = document.createElement('button');
     focusBtn.type = 'button';
-    focusBtn.className = 'tool-btn compact';
-    focusBtn.textContent = 'Focus';
-    focusBtn.title = 'Open only this file in Single File view';
+    focusBtn.className = 'quiet-btn card-action';
+    focusBtn.textContent = 'Open alone';
+    focusBtn.title = 'Show only this file';
 
-    rightEl.append(viewedLabel, fullFileBtn, focusBtn);
+    rightEl.append(fullFileBtn, focusBtn, viewedLabel);
     headerEl.append(leftEl, rightEl);
 
     const noticeEl = document.createElement('div');
@@ -463,6 +486,7 @@ class DiffViewerApp {
 
     const mountEl = document.createElement('div');
     mountEl.className = 'stacked-editor-mount hidden';
+    mountEl.classList.toggle('whole-file', isWholeFileChange(file));
 
     bodyEl.append(placeholderEl, mountEl);
     cardEl.append(headerEl, noticeEl, bodyEl);
@@ -474,6 +498,7 @@ class DiffViewerApp {
       noticeEl,
       placeholderEl,
       mountEl,
+      toggleEl: leftEl,
       viewedCheckbox,
       fullFileBtn,
       collapsed: isViewed,
@@ -533,6 +558,7 @@ class DiffViewerApp {
   private setCardCollapsed(card: StackedCardState, collapsed: boolean, token: number): void {
     card.collapsed = collapsed;
     card.cardEl.classList.toggle('collapsed-card', collapsed);
+    card.toggleEl.setAttribute('aria-expanded', String(!collapsed));
     if (!collapsed) {
       if (card.loadState === 'idle') {
         this.enqueueStackedCardLoad(card, token, true);
@@ -591,12 +617,10 @@ class DiffViewerApp {
       experimental: {
         showMoves: this.settings.showMoves,
       },
-      renderIndicators: true,
-      renderMarginRevertIcon: false,
-      scrollBeyondLastLine: false,
+      ...this.editorLook(),
       minimap: { enabled: false },
-      fontSize: this.settings.fontSize,
       stickyScroll: { enabled: false },
+      renderOverviewRuler: false,
       overviewRulerLanes: 0,
       useInlineViewWhenSpaceIsLimited: false,
     });
@@ -650,13 +674,13 @@ class DiffViewerApp {
 
   private syncStackedCardHeight(card: StackedCardState): void {
     if (!card.editor || card.collapsed) return;
-    const width = card.mountEl.clientWidth || this.stackedHostEl.clientWidth - 34;
+    const width = card.mountEl.clientWidth || this.stackedHostEl.clientWidth;
     if (width <= 0) return;
 
     const origH = card.editor.getOriginalEditor().getContentHeight();
     const modH = card.editor.getModifiedEditor().getContentHeight();
     const rawHeight = this.settings.renderSideBySide ? Math.max(origH, modH) : modH;
-    const height = Math.max(60, Math.ceil(rawHeight) + 14);
+    const height = Math.max(60, Math.ceil(rawHeight) + 8);
 
     if (height !== card.lastHeight || card.mountEl.style.height !== `${height}px`) {
       card.lastHeight = height;
@@ -680,6 +704,9 @@ class DiffViewerApp {
     this.stackedObserver = null;
     this.stackedResizeObserver?.disconnect();
     this.stackedResizeObserver = null;
+    this.stackedCardResizeObserver?.disconnect();
+    this.stackedCardResizeObserver = null;
+    this.pinnedScrollTop = null;
 
     for (const card of this.stackedCards.values()) {
       for (const d of card.disposables) {
@@ -734,12 +761,19 @@ class DiffViewerApp {
       this.enqueueStackedCardLoad(card, this.stackedSessionToken, true);
     }
     this.setStackedActiveFile(file, true);
-    this.activeFilePinned = true;
-    card.cardEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    this.pinnedScrollTop = () => card.cardEl.offsetTop;
+    this.scrollToPinned('smooth');
+  }
+
+  private scrollToPinned(behavior: ScrollBehavior): void {
+    if (!this.pinnedScrollTop || !this.activeFile) return;
+    // Filtered out: it has no position to scroll to
+    if (this.stackedCards.get(this.activeFile.displayPath)?.cardEl.classList.contains('hidden')) return;
+    this.stackedHostEl.scrollTo({ top: Math.max(0, this.pinnedScrollTop()), behavior });
   }
 
   private syncActiveCardFromScroll(): void {
-    if (this.activeFilePinned) return;
+    if (this.pinnedScrollTop) return;
     if (this.settings.viewMode !== 'stacked' || this.filteredFiles.length === 0) return;
     const hostTop = this.stackedHostEl.getBoundingClientRect().top;
     let bestFile: ChangedFile | null = null;
@@ -764,7 +798,7 @@ class DiffViewerApp {
   // ---------------------------------------------------------------------------
 
   private monacoThemeName(): string {
-    return this.settings.theme === 'vs-dark' ? 'vscode-dark-plus' : 'vscode-light-plus';
+    return this.settings.theme === 'vs-dark' ? DARK_THEME : LIGHT_THEME;
   }
 
   private applyTheme(): void {
@@ -774,13 +808,13 @@ class DiffViewerApp {
 
   private syncCardFullFileButton(card: StackedCardState): void {
     const hidden = card.hideUnchangedOverride ?? this.settings.hideUnchangedRegions;
-    card.fullFileBtn.textContent = hidden ? 'Full File' : 'Hide Unchanged';
-    card.fullFileBtn.classList.toggle('active', !hidden);
+    card.fullFileBtn.textContent = hidden ? 'Show full file' : 'Hide unchanged';
   }
 
   private updateEditorOptions(): void {
     const sharedOpts: monaco.editor.IDiffEditorOptions = {
       renderSideBySide: this.settings.renderSideBySide,
+      ...this.indicatorOptions(),
       ignoreTrimWhitespace: this.settings.ignoreTrimWhitespace,
       wordWrap: this.settings.wordWrap ? 'on' : 'off',
       diffWordWrap: this.settings.wordWrap ? 'on' : 'off',
@@ -805,18 +839,22 @@ class DiffViewerApp {
   }
 
   private syncToolbarButtons(): void {
-    this.btnViewMode.classList.toggle('active', this.settings.viewMode === 'stacked');
-    this.btnViewMode.textContent = this.settings.viewMode === 'stacked' ? 'Stacked' : 'Single';
+    const pressed: [HTMLButtonElement, boolean][] = [
+      [this.btnSplit, this.settings.renderSideBySide],
+      [this.btnInline, !this.settings.renderSideBySide],
+      [this.btnFullFile, this.settings.hideUnchangedRegions],
+      [this.btnViewMode, this.settings.viewMode === 'single'],
+      [this.btnWordWrap, this.settings.wordWrap],
+      [this.btnWhitespace, this.settings.ignoreTrimWhitespace],
+      [this.btnToggleSidebar, !this.sidebarEl.classList.contains('collapsed')],
+      [this.btnTheme, this.settings.theme === 'vs'],
+    ];
+    for (const [button, on] of pressed) button.setAttribute('aria-pressed', String(on));
+  }
 
-    this.btnFullFile.classList.toggle('active', this.settings.hideUnchangedRegions);
-    this.btnFullFile.textContent = this.settings.hideUnchangedRegions ? 'Hide Unchanged' : 'Full File';
-
-    this.btnSideBySide.classList.toggle('active', this.settings.renderSideBySide);
-    this.btnSideBySide.textContent = this.settings.renderSideBySide ? 'Split' : 'Inline';
-
-    this.btnWordWrap.classList.toggle('active', this.settings.wordWrap);
-    this.btnWhitespace.classList.toggle('active', this.settings.ignoreTrimWhitespace);
-    this.btnTheme.textContent = this.settings.theme === 'vs-dark' ? 'Dark' : 'Light';
+  private setMenuOpen(open: boolean): void {
+    this.menuEl.classList.toggle('hidden', !open);
+    this.btnViewMenu.setAttribute('aria-expanded', String(open));
   }
 
   private renderHeader(session: DiffSession): void {
@@ -858,7 +896,9 @@ class DiffViewerApp {
   private highlightSidebarActiveItem(activePath: string): void {
     const items = this.fileListEl.querySelectorAll<HTMLElement>('.file-item');
     for (const el of items) {
-      el.classList.toggle('active', el.dataset.filepath === activePath);
+      const active = el.dataset.filepath === activePath;
+      el.classList.toggle('active', active);
+      el.setAttribute('aria-current', String(active));
     }
     this.updateFileNavButtons();
   }
@@ -866,80 +906,72 @@ class DiffViewerApp {
   private renderFileList(): void {
     if (!this.session) return;
 
-    const totalAdd = this.session.files.reduce((sum, f) => sum + f.additions, 0);
-    const totalDel = this.session.files.reduce((sum, f) => sum + f.deletions, 0);
-    const viewedCount = this.session.files.filter((f) => this.viewedPaths.has(f.displayPath)).length;
+    const { files } = this.session;
+    const totalAdd = files.reduce((sum, f) => sum + f.additions, 0);
+    const totalDel = files.reduce((sum, f) => sum + f.deletions, 0);
+    const viewedCount = files.filter((f) => this.viewedPaths.has(f.displayPath)).length;
+    const shown = this.filteredFiles.length;
 
+    const count = shown === files.length ? `${shown}` : `${shown} of ${files.length}`;
     this.fileSummaryEl.innerHTML = `
-      <span>${this.filteredFiles.length}/${this.session.files.length} files (${viewedCount} viewed)</span>
-      <span><span class="stat-add">+${totalAdd}</span> <span class="stat-del">-${totalDel}</span></span>
+      <span>${count} ${files.length === 1 ? 'file' : 'files'}</span>
+      <span class="file-stats"><span class="stat-add">+${totalAdd}</span><span class="stat-del">\u2212${totalDel}</span></span>
     `;
+    this.progressTextEl.textContent = `${viewedCount} of ${files.length} viewed`;
+    this.progressBarEl.style.width = `${files.length ? (viewedCount / files.length) * 100 : 0}%`;
+    this.progressEl.classList.toggle('hidden', files.length === 0);
+    this.changeNavEl.classList.toggle('hidden', files.length === 0);
 
+    // Rebuilding the list would drop keyboard focus from it
+    const hadFocus = this.fileListEl.contains(document.activeElement);
     this.fileListEl.innerHTML = '';
+
+    // Files keep the diff's order, which [ ] and F7 follow, so a folder's heading can appear more than once
+    let lastDir: string | null = null;
     for (const file of this.filteredFiles) {
-      const item = document.createElement('div');
+      const { dir, name } = splitPath(file.displayPath);
+      if (dir !== lastDir) {
+        lastDir = dir;
+        const heading = document.createElement('div');
+        heading.className = 'file-group';
+        heading.textContent = dir.replace(/\/$/, '') || 'Project root';
+        heading.title = heading.textContent;
+        this.fileListEl.appendChild(heading);
+      }
+
+      const active = this.activeFile?.displayPath === file.displayPath;
+      const viewed = this.viewedPaths.has(file.displayPath);
+      const item = document.createElement('button');
+      item.type = 'button';
       item.className = 'file-item';
+      item.classList.toggle('active', active);
+      item.classList.toggle('viewed', viewed);
       item.dataset.filepath = file.displayPath;
-      item.setAttribute('role', 'option');
-      if (this.activeFile?.displayPath === file.displayPath) {
-        item.classList.add('active');
-      }
-      if (this.viewedPaths.has(file.displayPath)) {
-        item.classList.add('viewed');
-      }
+      item.title = file.displayPath;
+      item.setAttribute('aria-current', String(active));
 
-      const check = document.createElement('input');
-      check.type = 'checkbox';
-      check.className = 'file-check';
-      check.checked = this.viewedPaths.has(file.displayPath);
-      check.title = 'Mark as viewed';
-      check.addEventListener('click', (e) => {
-        e.stopPropagation();
-        this.toggleViewed(file.displayPath, check.checked);
-      });
-
-      const badge = document.createElement('span');
-      badge.className = `status-badge ${file.status}`;
-      badge.textContent = statusLetter(file.status);
-      badge.title = file.status;
-
-      const pathCol = document.createElement('div');
-      pathCol.className = 'file-path-col';
-
-      const lastSlash = file.displayPath.lastIndexOf('/');
       const nameEl = document.createElement('span');
       nameEl.className = 'file-name';
-      nameEl.textContent = lastSlash === -1 ? file.displayPath : file.displayPath.slice(lastSlash + 1);
-      nameEl.title = file.displayPath;
+      nameEl.textContent = name;
+      item.appendChild(nameEl);
 
-      pathCol.appendChild(nameEl);
-      if (lastSlash !== -1) {
-        const dirEl = document.createElement('span');
-        dirEl.className = 'file-dir';
-        dirEl.textContent = file.displayPath.slice(0, lastSlash);
-        pathCol.appendChild(dirEl);
+      const word = statusWord(file.status);
+      if (word) {
+        const wordEl = document.createElement('span');
+        wordEl.className = `file-status ${file.status}`;
+        wordEl.textContent = word;
+        item.appendChild(wordEl);
       }
 
-      const stats = document.createElement('span');
-      stats.className = 'file-stats';
-      if (file.isBinary) {
-        stats.textContent = 'BIN';
+      if (viewed) {
+        item.insertAdjacentHTML('beforeend', TICK);
       } else {
-        if (file.additions > 0) {
-          const add = document.createElement('span');
-          add.className = 'stat-add';
-          add.textContent = `+${file.additions}`;
-          stats.appendChild(add);
-        }
-        if (file.deletions > 0) {
-          const del = document.createElement('span');
-          del.className = 'stat-del';
-          del.textContent = `-${file.deletions}`;
-          stats.appendChild(del);
-        }
+        const stats = document.createElement('span');
+        stats.className = 'file-stats';
+        renderFileStats(stats, file);
+        item.appendChild(stats);
       }
 
-      item.append(check, badge, pathCol, stats);
       item.addEventListener('click', () => {
         if (this.settings.viewMode === 'stacked') {
           this.scrollToStackedFile(file);
@@ -949,6 +981,7 @@ class DiffViewerApp {
       });
 
       this.fileListEl.appendChild(item);
+      if (hadFocus && active) item.focus({ preventScroll: true });
     }
 
     this.updateFileNavButtons();
@@ -1004,11 +1037,12 @@ class DiffViewerApp {
     const line = Math.max(1, change.modifiedStartLineNumber || change.originalStartLineNumber);
 
     const modEditor = card!.editor!.getModifiedEditor();
-    const lineTop = modEditor.getTopForLineNumber(line);
-    const cardOffset = card!.mountEl.offsetTop + card!.cardEl.offsetTop;
-    const targetScroll = Math.max(0, cardOffset + lineTop - this.stackedHostEl.clientHeight / 3);
-    this.activeFilePinned = true;
-    this.stackedHostEl.scrollTo({ top: targetScroll, behavior: 'smooth' });
+    this.pinnedScrollTop = () =>
+      card!.cardEl.offsetTop +
+      card!.mountEl.offsetTop +
+      modEditor.getTopForLineNumber(line) -
+      this.stackedHostEl.clientHeight / 3;
+    this.scrollToPinned('smooth');
     modEditor.setPosition({ lineNumber: line, column: 1 });
     this.updateChangeCounter();
   }
@@ -1025,17 +1059,14 @@ class DiffViewerApp {
       } else {
         void this.selectSingleFile(nextFile);
       }
-      const activeEl = this.fileListEl.children[nextIdx] as HTMLElement | undefined;
+      const activeEl = this.fileListEl.querySelectorAll('.file-item')[nextIdx];
       activeEl?.scrollIntoView({ block: 'nearest' });
     }
   }
 
   private updateChangeCounter(): void {
-    if (this.totalChanges === 0) {
-      this.changeCounterEl.textContent = '0 / 0';
-    } else {
-      this.changeCounterEl.textContent = `${this.currentChangeIndex + 1} / ${this.totalChanges}`;
-    }
+    this.changeCounterEl.textContent =
+      this.totalChanges === 0 ? 'No changes' : `Change ${this.currentChangeIndex + 1} of ${this.totalChanges}`;
     const noFiles = this.filteredFiles.length === 0;
     this.btnPrevChange.disabled = this.settings.viewMode === 'single' ? this.totalChanges === 0 : noFiles;
     this.btnNextChange.disabled = this.settings.viewMode === 'single' ? this.totalChanges === 0 : noFiles;
@@ -1115,9 +1146,19 @@ class DiffViewerApp {
   private bindEvents(): void {
     this.btnToggleSidebar.addEventListener('click', () => {
       this.sidebarEl.classList.toggle('collapsed');
+      this.syncToolbarButtons();
       this.diffEditor?.layout();
       requestAnimationFrame(() => this.relayoutAllStackedCards());
     });
+
+    this.btnViewMenu.addEventListener('click', () => this.setMenuOpen(this.menuEl.classList.contains('hidden')));
+    window.addEventListener(
+      'pointerdown',
+      (e) => {
+        if (!this.menuRootEl.contains(e.target as Node)) this.setMenuOpen(false);
+      },
+      { capture: true }
+    );
 
     this.btnPrevChange.addEventListener('click', () => this.goToChange('previous'));
     this.btnNextChange.addEventListener('click', () => this.goToChange('next'));
@@ -1136,12 +1177,8 @@ class DiffViewerApp {
       void this.saveSettings();
     });
 
-    this.btnSideBySide.addEventListener('click', () => {
-      this.settings.renderSideBySide = !this.settings.renderSideBySide;
-      this.syncToolbarButtons();
-      this.updateEditorOptions();
-      void this.saveSettings();
-    });
+    this.btnSplit.addEventListener('click', () => this.setSideBySide(true));
+    this.btnInline.addEventListener('click', () => this.setSideBySide(false));
 
     this.btnWordWrap.addEventListener('click', () => {
       this.settings.wordWrap = !this.settings.wordWrap;
@@ -1187,7 +1224,7 @@ class DiffViewerApp {
 
     // The user is scrolling (wheel, touch, scrollbar or keyboard), so follow the scroll position again
     const unpinActiveFile = () => {
-      this.activeFilePinned = false;
+      this.pinnedScrollTop = null;
     };
     for (const type of ['wheel', 'touchmove', 'pointerdown'] as const) {
       this.stackedHostEl.addEventListener(type, unpinActiveFile, { capture: true, passive: true });
@@ -1215,9 +1252,13 @@ class DiffViewerApp {
         return;
       }
 
-      if (e.key === '/' && !e.metaKey && !e.ctrlKey) {
+      if (e.key === 'Escape' && !this.menuEl.classList.contains('hidden')) {
+        this.setMenuOpen(false);
+        this.btnViewMenu.focus();
+      } else if (e.key === '/' && !e.metaKey && !e.ctrlKey) {
         e.preventDefault();
         this.sidebarEl.classList.remove('collapsed');
+        this.syncToolbarButtons();
         this.fileFilterEl.focus();
         this.fileFilterEl.select();
       } else if (e.key === '[') {
@@ -1231,13 +1272,21 @@ class DiffViewerApp {
       } else if (e.key === 'u' && !e.metaKey && !e.ctrlKey) {
         this.btnFullFile.click();
       } else if (e.key === 's' && !e.metaKey && !e.ctrlKey) {
-        this.btnSideBySide.click();
+        this.setSideBySide(!this.settings.renderSideBySide);
       } else if (e.key === 'w' && !e.metaKey && !e.ctrlKey) {
         this.btnWordWrap.click();
       } else if (e.key === 'v' && !e.metaKey && !e.ctrlKey && this.activeFile) {
         this.toggleViewed(this.activeFile.displayPath, !this.viewedPaths.has(this.activeFile.displayPath));
       }
     });
+  }
+
+  private setSideBySide(sideBySide: boolean): void {
+    if (this.settings.renderSideBySide === sideBySide) return;
+    this.settings.renderSideBySide = sideBySide;
+    this.syncToolbarButtons();
+    this.updateEditorOptions();
+    void this.saveSettings();
   }
 
   private initSidebarResizer(): void {
@@ -1303,17 +1352,60 @@ function isTextEntry(target: EventTarget | null): boolean {
   return target instanceof HTMLTextAreaElement;
 }
 
-function statusLetter(status: FileStatus): string {
+/** What happened to the file, or '' for a plain edit, which needs no label. */
+function statusWord(status: FileStatus): string {
   switch (status) {
     case 'added':
-      return 'A';
+      return 'new';
     case 'deleted':
-      return 'D';
+      return 'deleted';
     case 'renamed':
-      return 'R';
+      return 'renamed';
     case 'modified':
-      return 'M';
+      return '';
   }
+}
+
+/** Every line of a new or deleted file changed, so highlighting single words would say nothing. */
+function isWholeFileChange(file: ChangedFile): boolean {
+  return file.status === 'added' || file.status === 'deleted';
+}
+
+/** Split a path into its folder (with the trailing slash) and file name. */
+function splitPath(path: string): { dir: string; name: string } {
+  const cut = path.lastIndexOf('/') + 1;
+  return { dir: path.slice(0, cut), name: path.slice(cut) };
+}
+
+/** Show a path with the file name emphasized, plus the old path or status where that matters. */
+function renderFilePath(el: HTMLElement, file: ChangedFile): void {
+  const { dir, name } = splitPath(file.displayPath);
+  const renamed = file.status === 'renamed' && file.oldPath !== file.newPath;
+  const nameEl = document.createElement('strong');
+  nameEl.textContent = name;
+  el.replaceChildren(renamed ? `${file.oldPath} → ${dir}` : dir, nameEl);
+  el.title = file.displayPath;
+
+  const word = statusWord(file.status);
+  if (word) {
+    const wordEl = document.createElement('span');
+    wordEl.className = `file-status ${file.status}`;
+    wordEl.textContent = word;
+    el.append(wordEl);
+  }
+}
+
+function renderFileStats(el: HTMLElement, file: ChangedFile): void {
+  el.replaceChildren();
+  const add = (className: string, text: string) => {
+    const span = document.createElement('span');
+    span.className = className;
+    span.textContent = text;
+    el.append(span);
+  };
+  if (file.isBinary) add('', 'Binary');
+  if (file.additions > 0) add('stat-add', `+${file.additions}`);
+  if (file.deletions > 0) add('stat-del', `\u2212${file.deletions}`);
 }
 
 const app = new DiffViewerApp();

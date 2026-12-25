@@ -8,13 +8,15 @@ const distDir = path.resolve('dist');
 fs.mkdirSync(distDir, { recursive: true });
 fs.mkdirSync(path.join(distDir, 'icons'), { recursive: true });
 
-// License texts for the code bundled into viewer.js and editor.worker.js.
+// License texts for the code and fonts bundled into the extension.
 // Monaco's own notices cover marked, but not the DOMPurify copy it vendors.
 function writeThirdPartyNotices() {
   const sources = [
     ['monaco-editor', 'node_modules/monaco-editor/LICENSE'],
     ['monaco-editor third-party notices', 'node_modules/monaco-editor/ThirdPartyNotices.txt'],
     ['DOMPurify', 'node_modules/dompurify/LICENSE'],
+    ['Geist', 'node_modules/@fontsource-variable/geist/LICENSE'],
+    ['Geist Mono', 'node_modules/@fontsource-variable/geist-mono/LICENSE'],
   ];
   const text = sources
     .map(([name, file]) => `===== ${name} =====\n\n${fs.readFileSync(file, 'utf8').trim()}\n`)
