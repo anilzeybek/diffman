@@ -7,6 +7,9 @@ const CHANGES_PER_FILE = 3;
 const CARD_HEIGHT = 200;
 const HOST_HEIGHT = 500;
 
+/** Editors in creation order, to check which ones are still open. */
+const editors = vi.hoisted(() => [] as { disposed: boolean }[]);
+
 vi.mock('../src/viewer/monacoSetup', () => {
   const disposable = { dispose() {} };
   const codeEditor = () => ({
@@ -30,8 +33,10 @@ vi.mock('../src/viewer/monacoSetup', () => {
           const original = codeEditor();
           const modified = codeEditor();
           const onDiff: (() => void)[] = [];
+          const state = { disposed: false };
+          editors.push(state);
           return {
-            ...disposable,
+            dispose: () => (state.disposed = true),
             layout() {},
             updateOptions() {},
             setModel: () => onDiff.forEach((listener) => listener()),
@@ -164,6 +169,7 @@ beforeEach(() => {
   localStorage.clear();
   cardHeights = {};
   resizeCallbacks = [];
+  editors.length = 0;
   listeners = [];
   const add = window.addEventListener.bind(window);
   vi.spyOn(window, 'addEventListener').mockImplementation(((...args: Parameters<typeof add>) => {
@@ -227,6 +233,20 @@ describe('single-key shortcuts', () => {
     expect(layout()).toBe('Inline');
     press('s', document.getElementById('file-filter')!);
     expect(layout()).toBe('Inline');
+  });
+});
+
+describe('switching to one file', () => {
+  // Monaco's shared hover helpers belong to the last editor created, and throw once it is disposed
+  it.each([
+    ['T', () => press('t')],
+    ['Open alone', () => document.querySelector<HTMLElement>('.card-action:nth-child(2)')!.click()],
+  ])('leaves the last created editor open (%s)', async (_name, switchView) => {
+    await openViewer(3);
+    switchView();
+    await tick(10);
+    expect(editors.at(-1)!.disposed).toBe(false);
+    expect(editors.filter((e) => !e.disposed)).toHaveLength(1);
   });
 });
 

@@ -46,11 +46,7 @@ This is an independent project. It is not affiliated with or endorsed by GitHub 
 
 **Graphics**
 - Store icon: `dist/icons/icon128.png`
-- Screenshots: 1 to 5, each 1280x800 or 640x400. Use a public repository, never private code. Suggested shots:
-  1. Stacked view of a pull request with word-level highlights
-  2. Hidden lines expanded inside a file
-  3. The button on a GitHub pull request page
-  4. Light theme with the inline diff
+- Screenshots: upload the five files in `store/screenshots/`, in order (1280x800, taken from a public repository)
 
 ## Privacy practices tab
 

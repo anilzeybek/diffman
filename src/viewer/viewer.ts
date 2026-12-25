@@ -203,7 +203,7 @@ class DiffViewerApp {
     } else {
       this.disposeStackedView();
       this.showSingleShell();
-      this.diffEditor?.layout();
+      this.recreateSingleDiffEditor();
       await this.selectSingleFile(targetFile);
     }
   }
@@ -271,6 +271,19 @@ class DiffViewerApp {
       }
       this.updateChangeCounter();
     });
+  }
+
+  /**
+   * Monaco keeps page-wide hover helpers that belong to the last editor created. Once the stacked editors are
+   * disposed, those are dead, and drawing a "moved code" label would throw, so follow up with a new editor.
+   */
+  private recreateSingleDiffEditor(): void {
+    this.diffEditor?.dispose();
+    this.currentOriginalModel?.dispose();
+    this.currentModifiedModel?.dispose();
+    this.currentOriginalModel = null;
+    this.currentModifiedModel = null;
+    this.createSingleDiffEditor();
   }
 
   private async selectSingleFile(file: ChangedFile): Promise<void> {
