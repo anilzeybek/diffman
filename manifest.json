@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "GitHub VS Code Diff",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "One-click full-file VS Code (Monaco) diff viewer for GitHub Pull Requests, Commits, and Comparisons. Uses your active GitHub session — no access token required.",
   "icons": {
     "16": "icons/icon16.png",
