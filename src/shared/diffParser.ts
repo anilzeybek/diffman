@@ -140,7 +140,8 @@ export function parseUnifiedDiff(diffText: string): ChangedFile[] {
     return [];
   }
 
-  const lines = diffText.split(/\r?\n/);
+  // Split on \n only: a trailing \r belongs to the file content of a CRLF file and must survive in `patch`
+  const lines = diffText.split('\n');
   const files: ChangedFile[] = [];
 
   let i = 0;
@@ -191,7 +192,7 @@ export function parseUnifiedDiff(diffText: string): ChangedFile[] {
           }
         } else if (
           line.startsWith('Binary files ') ||
-          line === 'GIT binary patch'
+          line.trimEnd() === 'GIT binary patch'
         ) {
           isBinary = true;
         } else if (line.startsWith('@@ ')) {
@@ -263,4 +264,71 @@ export function extractHunkPreview(patch: string): { original: string; modified:
     original: originalLines.join('\n'),
     modified: modifiedLines.join('\n'),
   };
+}
+
+/**
+ * Rebuild the base version of a file by undoing its patch on the full head version.
+ * Returns null if the patch doesn't match the head text (e.g. the branch moved after the diff was fetched).
+ */
+export function reverseApplyPatch(modified: string, patch: string): string | null {
+  const head = modified.split('\n');
+  const headEndsWithNewline = head[head.length - 1] === '';
+  if (headEndsWithNewline) head.pop();
+
+  const patchLines = patch.split('\n');
+  const base: string[] = [];
+  let cursor = 0; // Next unread line in `head`
+  let baseEndsWithNewline = true;
+  let sawHunk = false;
+
+  let i = 0;
+  while (i < patchLines.length) {
+    const hunk = patchLines[i].match(/^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+    i++;
+    if (!hunk) continue;
+    sawHunk = true;
+
+    let baseLeft = Number(hunk[1] ?? 1);
+    let headLeft = Number(hunk[3] ?? 1);
+    // With zero head lines, the header names the line *before* the hunk
+    const hunkStart = headLeft === 0 ? Number(hunk[2]) : Number(hunk[2]) - 1;
+    if (hunkStart < cursor || hunkStart > head.length) return null;
+    while (cursor < hunkStart) base.push(head[cursor++]);
+
+    // Use the header's line counts, so content such as `--- x` is never mistaken for a file header
+    let previousMarker = '';
+    while (i < patchLines.length && (baseLeft > 0 || headLeft > 0 || patchLines[i].startsWith('\\'))) {
+      const marker = patchLines[i][0];
+      // Response.text() drops a leading byte order mark from the file, but the patch keeps it
+      const content = patchLines[i].slice(1).replace(/^\uFEFF/, '');
+      i++;
+
+      if (marker === '\\') {
+        // "\ No newline at end of file" describes the line above it
+        if (previousMarker !== '+') baseEndsWithNewline = false;
+        continue;
+      }
+      if (marker !== ' ' && marker !== '+' && marker !== '-') return null;
+      if (marker !== '-') {
+        if (head[cursor] !== content) return null;
+        cursor++;
+        headLeft--;
+      }
+      if (marker !== '+') {
+        base.push(content);
+        baseLeft--;
+      }
+      previousMarker = marker;
+    }
+    if (baseLeft !== 0 || headLeft !== 0) return null;
+  }
+
+  // Lines after the last hunk are unchanged, and so is how the file ends
+  if (cursor < head.length || !sawHunk) {
+    baseEndsWithNewline = headEndsWithNewline;
+    while (cursor < head.length) base.push(head[cursor++]);
+  }
+
+  if (base.length === 0) return '';
+  return base.join('\n') + (baseEndsWithNewline ? '\n' : '');
 }

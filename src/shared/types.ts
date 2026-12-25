@@ -48,12 +48,21 @@ export interface ChangedFile {
   patch: string;
 }
 
+export interface RepoRef {
+  owner: string;
+  repo: string;
+}
+
 export interface DiffSession {
   target: DiffTarget;
   title: string;
   subtitle: string;
+  /** Exact commit the diff starts from; empty when unknown (base files are then rebuilt from the patch) */
   baseSha: string;
+  /** Head commit SHA, or the head branch name for comparisons */
   headSha: string;
+  /** Repo that holds the head commit, when it differs from the target repo (cross-fork comparisons) */
+  headRepo?: RepoRef;
   baseLabel?: string;
   headLabel?: string;
   files: ChangedFile[];

@@ -8,11 +8,13 @@ import {
   type ViewerSettings,
 } from '../shared/types';
 import { parseGitHubUrl } from '../shared/urlParser';
+import { LoadQueue } from './loadQueue';
 import { monaco } from './monacoSetup';
 import './viewer.css';
 
 const SETTINGS_KEY = 'gh_vscode_diff_settings_v2';
 const MAX_CONCURRENT_STACKED_LOADS = 3;
+const SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ']);
 
 interface StackedCardState {
   file: ChangedFile;
@@ -54,9 +56,15 @@ class DiffViewerApp {
   private stackedCards = new Map<string, StackedCardState>();
   private stackedObserver: IntersectionObserver | null = null;
   private stackedResizeObserver: ResizeObserver | null = null;
-  private stackedLoadQueue: StackedCardState[] = [];
-  private activeStackedLoads = 0;
+  private readonly stackedLoadQueue = new LoadQueue<StackedCardState>(MAX_CONCURRENT_STACKED_LOADS, (card) =>
+    this.mountStackedCardEditor(card, this.stackedSessionToken)
+  );
   private stackedSessionToken = 0;
+  /**
+   * True after we scroll to a file or change ourselves, until the user scrolls. While set, scroll position
+   * doesn't pick the active file: the target may not be topmost (e.g. the last file can't scroll that far).
+   */
+  private activeFilePinned = false;
 
   // DOM refs
   private readonly prTitleEl = document.getElementById('pr-title')!;
@@ -363,6 +371,7 @@ class DiffViewerApp {
           this.enqueueStackedCardLoad(card, token, true);
         }
         if (focusFile && focusFile !== this.session.files[0]) {
+          this.activeFilePinned = true;
           requestAnimationFrame(() => {
             card.cardEl.scrollIntoView({ block: 'start' });
           });
@@ -544,27 +553,7 @@ class DiffViewerApp {
     card.loadState = 'loading';
     card.placeholderEl.textContent = `Loading ${card.file.displayPath}…`;
 
-    if (prioritize) {
-      this.stackedLoadQueue.unshift(card);
-    } else {
-      this.stackedLoadQueue.push(card);
-    }
-    this.drainStackedLoadQueue(token);
-  }
-
-  private drainStackedLoadQueue(token: number): void {
-    while (
-      this.activeStackedLoads < MAX_CONCURRENT_STACKED_LOADS &&
-      this.stackedLoadQueue.length > 0 &&
-      token === this.stackedSessionToken
-    ) {
-      const next = this.stackedLoadQueue.shift()!;
-      this.activeStackedLoads++;
-      void this.mountStackedCardEditor(next, token).finally(() => {
-        this.activeStackedLoads--;
-        this.drainStackedLoadQueue(token);
-      });
-    }
+    this.stackedLoadQueue.add(card, prioritize);
   }
 
   private async mountStackedCardEditor(card: StackedCardState, token: number): Promise<void> {
@@ -686,7 +675,7 @@ class DiffViewerApp {
 
   private disposeStackedView(): void {
     this.stackedSessionToken++;
-    this.stackedLoadQueue = [];
+    this.stackedLoadQueue.clear();
     this.stackedObserver?.disconnect();
     this.stackedObserver = null;
     this.stackedResizeObserver?.disconnect();
@@ -745,10 +734,12 @@ class DiffViewerApp {
       this.enqueueStackedCardLoad(card, this.stackedSessionToken, true);
     }
     this.setStackedActiveFile(file, true);
+    this.activeFilePinned = true;
     card.cardEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
   private syncActiveCardFromScroll(): void {
+    if (this.activeFilePinned) return;
     if (this.settings.viewMode !== 'stacked' || this.filteredFiles.length === 0) return;
     const hostTop = this.stackedHostEl.getBoundingClientRect().top;
     let bestFile: ChangedFile | null = null;
@@ -1016,6 +1007,7 @@ class DiffViewerApp {
     const lineTop = modEditor.getTopForLineNumber(line);
     const cardOffset = card!.mountEl.offsetTop + card!.cardEl.offsetTop;
     const targetScroll = Math.max(0, cardOffset + lineTop - this.stackedHostEl.clientHeight / 3);
+    this.activeFilePinned = true;
     this.stackedHostEl.scrollTo({ top: targetScroll, behavior: 'smooth' });
     modEditor.setPosition({ lineNumber: line, column: 1 });
     this.updateChangeCounter();
@@ -1193,17 +1185,30 @@ class DiffViewerApp {
       });
     });
 
+    // The user is scrolling (wheel, touch, scrollbar or keyboard), so follow the scroll position again
+    const unpinActiveFile = () => {
+      this.activeFilePinned = false;
+    };
+    for (const type of ['wheel', 'touchmove', 'pointerdown'] as const) {
+      this.stackedHostEl.addEventListener(type, unpinActiveFile, { capture: true, passive: true });
+    }
+
+    // Capture phase, so F7 reaches us before a focused Monaco editor opens its accessible diff viewer
+    window.addEventListener(
+      'keydown',
+      (e) => {
+        if (SCROLL_KEYS.has(e.key)) unpinActiveFile();
+        if (e.key !== 'F7') return;
+        e.preventDefault();
+        e.stopPropagation();
+        this.goToChange(e.shiftKey ? 'previous' : 'next');
+      },
+      { capture: true }
+    );
+
     // Keyboard shortcuts
     window.addEventListener('keydown', (e) => {
-      if (e.key === 'F7') {
-        e.preventDefault();
-        this.goToChange(e.shiftKey ? 'previous' : 'next');
-        return;
-      }
-
-      const tag = (e.target as HTMLElement | null)?.tagName ?? '';
-      const inInput = tag === 'INPUT' || tag === 'TEXTAREA';
-      if (inInput) {
+      if (isTextEntry(e.target)) {
         if (e.key === 'Escape') {
           this.fileFilterEl.blur();
         }
@@ -1290,6 +1295,12 @@ class DiffViewerApp {
       // Ignore storage errors
     }
   }
+}
+
+/** Whether typing in this element enters text (unlike a focused checkbox, where shortcuts should still work). */
+function isTextEntry(target: EventTarget | null): boolean {
+  if (target instanceof HTMLInputElement) return target.type !== 'checkbox';
+  return target instanceof HTMLTextAreaElement;
 }
 
 function statusLetter(status: FileStatus): string {

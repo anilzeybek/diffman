@@ -1,4 +1,4 @@
-import { extractHunkPreview, parseUnifiedDiff } from './diffParser';
+import { extractHunkPreview, parseUnifiedDiff, reverseApplyPatch } from './diffParser';
 import type {
   ChangedFile,
   CommitTarget,
@@ -7,6 +7,7 @@ import type {
   DiffTarget,
   FileContents,
   PullTarget,
+  RepoRef,
 } from './types';
 import { encodeRepoPath } from './urlParser';
 
@@ -121,6 +122,21 @@ export function extractCommitMetadata(
   }
 
   return { title, baseSha, headSha };
+}
+
+/**
+ * Resolve one side of a compare spec: `branch`, `owner:branch` or `owner:repo:branch`.
+ */
+export function parseCompareRef(spec: string, target: RepoRef): RepoRef & { ref: string } {
+  // Git ref names can't contain ':', so any colon separates the fork from the branch
+  const parts = spec.split(':');
+  if (parts.length === 3) {
+    return { owner: parts[0], repo: parts[1], ref: parts[2] };
+  }
+  if (parts.length === 2) {
+    return { owner: parts[0], repo: target.repo, ref: parts[1] };
+  }
+  return { owner: target.owner, repo: target.repo, ref: spec };
 }
 
 async function fetchTextWithSession(url: string, headers: Record<string, string> = {}): Promise<Response> {
@@ -258,12 +274,9 @@ export class GitHubDiffClient {
     const spec = `${encodeURIComponent(target.baseRef)}${target.dots}${encodeURIComponent(target.headRef)}`;
     const base = `https://github.com/${target.owner}/${target.repo}/compare/${spec}`;
 
-    const [htmlRes, diffRes] = await Promise.all([
-      fetchTextWithSession(base),
-      fetchTextWithSession(`${base}.diff`),
-    ]);
+    const diffRes = await fetchTextWithSession(`${base}.diff`);
 
-    if (isLoginRedirect(htmlRes) || isLoginRedirect(diffRes)) {
+    if (isLoginRedirect(diffRes)) {
       throw new Error(
         'GitHub redirected to sign-in. Make sure you are logged into github.com in this browser.'
       );
@@ -273,23 +286,19 @@ export class GitHubDiffClient {
       throw new Error(`Failed to fetch comparison diff (HTTP ${diffRes.status}).`);
     }
 
-    const [html, diffText] = await Promise.all([
-      htmlRes.ok ? htmlRes.text() : Promise.resolve(''),
-      diffRes.text(),
-    ]);
-
-    const meta = extractPrMetadataFromHtml(html);
-    const files = parseUnifiedDiff(diffText);
+    const head = parseCompareRef(target.headRef, target);
 
     return {
       target,
       title: `Compare ${target.baseRef}${target.dots}${target.headRef}`,
       subtitle: `${target.owner}/${target.repo}`,
-      baseSha: meta.baseSha || target.baseRef,
-      headSha: meta.headSha || target.headRef,
+      // The diff starts at the merge base, not at the tip of `baseRef`, and GitHub doesn't expose that commit here
+      baseSha: '',
+      headSha: head.ref,
+      headRepo: { owner: head.owner, repo: head.repo },
       baseLabel: target.baseRef,
       headLabel: target.headRef,
-      files,
+      files: parseUnifiedDiff(await diffRes.text()),
     };
   }
 
@@ -317,8 +326,6 @@ export class GitHubDiffClient {
       };
     }
 
-    const { owner, repo } = session.target;
-
     // If commit SHAs couldn't be determined, fall back cleanly to patch preview
     if (!session.headSha && file.status !== 'deleted') {
       const preview = extractHunkPreview(file.patch);
@@ -329,16 +336,27 @@ export class GitHubDiffClient {
       };
     }
 
+    const baseRepo = session.target;
+    const headRepo = session.headRepo ?? session.target;
+
     try {
-      const [original, modified] = await Promise.all([
-        file.status === 'added' || !session.baseSha || !file.oldPath
+      const [fetchedOriginal, modified] = await Promise.all([
+        file.status === 'added' || !session.baseSha
           ? Promise.resolve('')
-          : this.fetchRawBlob(owner, repo, session.baseSha, file.oldPath),
-        file.status === 'deleted' || !session.headSha || !file.newPath
+          : this.fetchRawBlob(baseRepo, session.baseSha, file.oldPath),
+        file.status === 'deleted'
           ? Promise.resolve('')
-          : this.fetchRawBlob(owner, repo, session.headSha, file.newPath),
+          : this.fetchRawBlob(headRepo, session.headSha, file.newPath),
       ]);
 
+      if (file.status === 'added' || session.baseSha) {
+        return { original: fetchedOriginal, modified };
+      }
+
+      const original = reverseApplyPatch(modified, file.patch);
+      if (original === null) {
+        throw new Error('the file no longer matches this diff');
+      }
       return { original, modified };
     } catch (err) {
       const preview = extractHunkPreview(file.patch);
@@ -354,8 +372,7 @@ export class GitHubDiffClient {
   }
 
   private async fetchRawBlob(
-    owner: string,
-    repo: string,
+    { owner, repo }: RepoRef,
     ref: string,
     filePath: string
   ): Promise<string> {
@@ -382,10 +399,6 @@ export class GitHubDiffClient {
       if (Array.isArray(rawLines)) {
         return rawLines.join('\n');
       }
-    }
-
-    if (rawRes.status === 404) {
-      return '';
     }
 
     throw new Error(`HTTP ${rawRes.status} for ${filePath}`);
