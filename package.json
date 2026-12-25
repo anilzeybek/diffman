@@ -1,0 +1,23 @@
+{
+  "name": "gh-vscode-diff",
+  "version": "1.0.0",
+  "description": "One-click VS Code (Monaco) diff viewer for GitHub Pull Requests, Commits, and Comparisons — no access token required.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "watch": "node build.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "monaco-editor": "^0.58.0"
+  },
+  "devDependencies": {
+    "@types/chrome": "^0.1.38",
+    "esbuild": "^0.28.2",
+    "typescript": "^6.0.2",
+    "vitest": "^4.1.0"
+  }
+}
