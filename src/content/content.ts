@@ -63,6 +63,18 @@ function createButton(floating: boolean): HTMLButtonElement {
   btn.addEventListener('click', (e) => {
     e.preventDefault();
     e.stopPropagation();
+    // After the extension updates, tabs that were already open keep this old script, which can't reach it any more.
+    // Ask before refreshing: the page may hold an unsent comment.
+    if (!chrome.runtime?.id) {
+      if (btn.dataset.outdated) {
+        window.location.reload();
+        return;
+      }
+      btn.dataset.outdated = 'true';
+      btn.title = 'Diffman was updated. Click again to refresh this page.';
+      btn.querySelector('span')!.textContent = 'Refresh to use Diffman';
+      return;
+    }
     void chrome.runtime.sendMessage({
       type: 'OPEN_DIFF_VIEWER',
       url: window.location.href,
