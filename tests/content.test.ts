@@ -50,4 +50,40 @@ describe('Diffman button on GitHub', () => {
     await new Promise((r) => setTimeout(r, 30));
     expect(document.getElementById('gh-vscode-diff-btn')).toBeNull();
   });
+
+  it('mounts inline in Primer React PageHeader actions and upgrades from floating', async () => {
+    expect(button().classList.contains('gh-vscode-diff-floating')).toBe(true);
+    expect(button().querySelector('.diffman-mark')).not.toBeNull();
+
+    const main = document.createElement('main');
+    const actions = document.createElement('div');
+    actions.setAttribute('data-component', 'PH_Actions');
+    Object.defineProperty(actions, 'offsetParent', { configurable: true, get: () => document.body });
+    main.appendChild(actions);
+    document.body.appendChild(main);
+
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(button().parentElement).toBe(actions);
+    expect(button().classList.contains('gh-vscode-diff-floating')).toBe(false);
+    expect(button().classList.contains('diffman-size-md')).toBe(true);
+  });
+
+  it('mounts beside Browse files on commit pages when PageHeader actions are absent', async () => {
+    vi.resetModules();
+    document.body.innerHTML =
+      '<main><div id="commit-actions"><a href="/o/r/tree/1234567">Browse files</a></div></main>';
+    const actions = document.getElementById('commit-actions')!;
+    const link = actions.querySelector('a')!;
+    Object.defineProperty(actions, 'offsetParent', { configurable: true, get: () => document.body });
+    Object.defineProperty(link, 'offsetParent', { configurable: true, get: () => document.body });
+
+    (window as unknown as { happyDOM: { setURL(url: string): void } }).happyDOM.setURL(
+      'https://github.com/o/r/commit/1234567'
+    );
+    await import('../src/content/content');
+
+    expect(button().parentElement).toBe(actions);
+    expect(button().classList.contains('gh-vscode-diff-floating')).toBe(false);
+  });
 });
