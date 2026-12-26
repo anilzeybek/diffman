@@ -107,6 +107,26 @@ body {
   flex: none;
 }
 
+.topbar .icon-btn {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  margin: 0 -6px 0 -4px;
+  padding: 0;
+  border-radius: 8px;
+  color: var(--mute);
+}
+
+.topbar .icon-btn svg {
+  stroke-width: 1.5;
+}
+
+.topbar .icon-btn[aria-expanded='true'] {
+  color: var(--ink);
+}
+
 .logo {
   flex: none;
 }
@@ -114,6 +134,8 @@ body {
 .title-block {
   flex: 1;
   min-width: 0;
+  overflow: clip;
+  overflow-clip-margin: 3px;
 }
 
 .pr-title,
@@ -199,6 +221,27 @@ body {
   flex: none;
 }
 
+/* Sits left of the mode switch, and keeps its width, so that nothing beside it moves */
+.topbar .collapse-all {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex: none;
+  width: 120px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-weight: 500;
+  color: var(--mute);
+}
+
+.topbar .collapse-all:hover:not(:disabled) {
+  background: var(--raise);
+  color: var(--ink);
+}
+
 .topbar .menu-trigger {
   display: flex;
   align-items: center;
@@ -210,6 +253,7 @@ body {
   font-weight: 500;
 }
 
+.icon-btn:hover,
 .menu-trigger:hover,
 .menu-trigger[aria-expanded='true'],
 .menu-item:hover,
@@ -278,7 +322,8 @@ body {
   border-right: 1px solid var(--line);
 }
 
-.sidebar.collapsed {
+.sidebar.collapsed,
+.sidebar.collapsed + .resizer {
   display: none;
 }
 
@@ -449,13 +494,35 @@ body {
   flex: none;
 }
 
-.file-chevron {
-  display: flex;
+/* Minus while the file is open, plus once it is collapsed */
+.fold-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  background: var(--raise);
   color: var(--mute);
 }
 
-.collapsed-card .file-chevron {
-  transform: rotate(-90deg);
+.file-header-left:hover:not(:disabled) .fold-icon {
+  background: var(--line);
+  color: var(--ink);
+}
+
+.fold-plus {
+  display: none;
+}
+
+.collapsed-card .fold-plus,
+.all-collapsed .fold-plus {
+  display: inline;
+}
+
+/* The file that shortcuts act on, which the file list doesn't show while hidden */
+.active-card .file-header {
+  box-shadow: inset 2px 0 var(--ink);
 }
 
 .file-path {
@@ -484,6 +551,7 @@ body {
   color: var(--mute);
 }
 
+.collapse-all:disabled,
 .quiet-btn:disabled,
 .change-nav button:disabled {
   opacity: 0.4;
@@ -500,10 +568,6 @@ body {
   .stacked-card:focus-within .card-action {
     opacity: 1;
   }
-}
-
-.collapsed-card .card-action {
-  display: none;
 }
 
 .viewed-label {
@@ -569,7 +633,9 @@ body {
   white-space: pre-wrap;
 }
 
+/* Positioned, so that a card's offsetTop is its scroll position */
 .stacked-host {
+  position: relative;
   flex: 1;
   min-height: 0;
   overflow: hidden auto;
@@ -680,8 +746,49 @@ body {
   justify-content: center;
 }
 
-@media (max-width: 860px) {
+@media (max-width: 1100px) {
   .viewed-progress {
     display: none;
+  }
+}
+
+@media (max-width: 860px) {
+  .topbar .collapse-all {
+    width: 32px;
+  }
+
+  #collapse-all-label {
+    display: none;
+  }
+}
+
+/* Half a laptop screen: make room for the controls */
+@media (max-width: 720px) {
+  .topbar {
+    gap: 8px;
+    padding-inline: 10px;
+  }
+
+  .topbar .icon-btn {
+    margin: 0;
+  }
+
+  .segmented button {
+    padding: 0 8px;
+  }
+
+  .logo,
+  .pr-subtitle {
+    display: none;
+  }
+}
+
+@media (max-width: 540px) {
+  .title-block {
+    display: none;
+  }
+
+  .topbar .icon-btn {
+    margin-right: auto;
   }
 }

@@ -7,6 +7,7 @@ import {
   type FileContents,
   type FileStatus,
   type ViewerSettings,
+  type ViewMode,
 } from '../shared/types';
 import { parseGitHubUrl } from '../shared/urlParser';
 import { LoadQueue } from './loadQueue';
@@ -16,7 +17,11 @@ import './viewer.css';
 const SETTINGS_KEY = 'gh_vscode_diff_settings_v2';
 const MAX_CONCURRENT_STACKED_FETCHES = 6;
 const MOUNT_FRAME_BUDGET_MS = 8;
-const CHEVRON = '<svg width="12" height="12" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" /></svg>';
+const FOLD_ICON =
+  '<svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M1.5 5H8.5" /><path class="fold-plus" d="M5 1.5V8.5" /></svg>';
+/** Up to this width the file list starts hidden, whatever the saved setting. */
+const NARROW_WIDTH = 860;
+const IS_MAC = /mac/i.test(navigator.platform);
 const TICK =
   '<svg class="file-tick" width="14" height="14" viewBox="0 0 14 14" role="img" aria-label="Viewed"><path d="M2.5 7.5 5.5 10.5 11.5 3.5" /></svg>';
 const SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ']);
@@ -30,10 +35,7 @@ interface StackedCardState {
   mountEl: HTMLElement;
   toggleEl: HTMLButtonElement;
   viewedCheckbox: HTMLInputElement;
-  fullFileBtn: HTMLButtonElement;
   collapsed: boolean;
-  /** Optional per-card override for hideUnchangedRegions (null = follow global setting) */
-  hideUnchangedOverride: boolean | null;
   loadState: 'idle' | 'loading' | 'loaded';
   editor: monaco.editor.IStandaloneDiffEditor | null;
   origModel: monaco.editor.ITextModel | null;
@@ -64,6 +66,8 @@ class DiffViewerApp {
   private filteredFiles: ChangedFile[] = [];
   private activeFile: ChangedFile | null = null;
   private viewedPaths = new Set<string>();
+  /** Files collapsed in stacked mode; kept here so that a trip to single file mode doesn't reopen them */
+  private collapsedPaths = new Set<string>();
   private sidebarItemsByPath = new Map<string, HTMLButtonElement>();
   private activeSidebarPath: string | null = null;
 
@@ -78,7 +82,6 @@ class DiffViewerApp {
   // Stacked mode state
   private stackedCards = new Map<string, StackedCardState>();
   private visibleCards = new Set<StackedCardState>();
-  private cardsWithHideOverride = new Set<StackedCardState>();
   private optionsVersion = 0;
   private layoutVersion = 0;
   private stackedObserver: IntersectionObserver | null = null;
@@ -131,8 +134,10 @@ class DiffViewerApp {
   private readonly btnToggleSidebar = document.getElementById('toggle-sidebar') as HTMLButtonElement;
   private readonly btnPrevChange = document.getElementById('btn-prev-change') as HTMLButtonElement;
   private readonly btnNextChange = document.getElementById('btn-next-change') as HTMLButtonElement;
-  private readonly btnViewMode = document.getElementById('btn-view-mode') as HTMLButtonElement;
-  private readonly btnFullFile = document.getElementById('btn-full-file') as HTMLButtonElement;
+  private readonly btnStacked = document.getElementById('btn-stacked') as HTMLButtonElement;
+  private readonly btnSingle = document.getElementById('btn-single') as HTMLButtonElement;
+  private readonly btnCollapseAll = document.getElementById('btn-collapse-all') as HTMLButtonElement;
+  private readonly collapseAllLabelEl = document.getElementById('collapse-all-label')!;
   private readonly btnSplit = document.getElementById('btn-split') as HTMLButtonElement;
   private readonly btnInline = document.getElementById('btn-inline') as HTMLButtonElement;
   private readonly btnWordWrap = document.getElementById('btn-word-wrap') as HTMLButtonElement;
@@ -154,8 +159,8 @@ class DiffViewerApp {
 
     await this.loadSettings();
     this.applyTheme();
-    // Narrow windows need the width for code; the View menu or B brings the list back
-    if (window.innerWidth <= 860) this.sidebarEl.classList.add('collapsed');
+    // Narrow windows need the width for code; the button beside the logo brings the list back
+    this.sidebarEl.classList.toggle('collapsed', !this.settings.sidebarOpen || window.innerWidth <= NARROW_WIDTH);
     this.syncToolbarButtons();
     this.bindEvents();
     this.initSidebarResizer();
@@ -187,6 +192,7 @@ class DiffViewerApp {
       this.session = session;
       this.indexSessionFiles(session);
       this.loadViewedState();
+      this.collapsedPaths = new Set(this.viewedPaths);
       this.renderHeader(session);
       this.filteredFiles = [...session.files];
 
@@ -231,15 +237,25 @@ class DiffViewerApp {
 
   private showSingleShell(): void {
     this.fileBarEl.classList.remove('hidden');
+    this.btnCollapseAll.classList.add('hidden');
     this.editorHostEl.classList.remove('hidden');
     this.stackedHostEl.classList.add('hidden');
   }
 
   private showStackedShell(): void {
     this.fileBarEl.classList.add('hidden');
+    this.btnCollapseAll.classList.remove('hidden');
     this.noticeBannerEl.classList.add('hidden');
     this.editorHostEl.classList.add('hidden');
     this.stackedHostEl.classList.remove('hidden');
+  }
+
+  private setViewMode(mode: ViewMode, focusFile?: ChangedFile): void {
+    if (this.settings.viewMode === mode) return;
+    this.settings.viewMode = mode;
+    this.syncToolbarButtons();
+    void this.saveSettings();
+    void this.activateCurrentViewMode(focusFile);
   }
 
   private async activateCurrentViewMode(focusFile?: ChangedFile): Promise<void> {
@@ -289,12 +305,6 @@ class DiffViewerApp {
       ignoreTrimWhitespace: this.settings.ignoreTrimWhitespace,
       wordWrap: this.settings.wordWrap ? 'on' : 'off',
       diffWordWrap: this.settings.wordWrap ? 'on' : 'off',
-      hideUnchangedRegions: {
-        enabled: this.settings.hideUnchangedRegions,
-        contextLineCount: 3,
-        minimumLineCount: 3,
-        revealLineCount: 20,
-      },
     };
   }
 
@@ -310,6 +320,7 @@ class DiffViewerApp {
         showMoves: this.settings.showMoves,
       },
       ...this.editorLook(),
+      hideUnchangedRegions: { enabled: false },
       minimap: { enabled: this.settings.minimap },
       stickyScroll: { enabled: true },
       // Room to scroll the last lines clear of the floating change navigator
@@ -436,9 +447,6 @@ class DiffViewerApp {
           card.isIntersecting = entry.isIntersecting;
           if (entry.isIntersecting) {
             this.visibleCards.add(card);
-            if (card.appliedOptionsVersion !== this.optionsVersion) {
-              this.syncCardFullFileButton(card);
-            }
             if (!card.collapsed && card.loadState === 'idle') {
               this.enqueueStackedCardLoad(card, token);
             } else if (card.editor && !card.collapsed && this.cardNeedsUpdate(card)) {
@@ -474,6 +482,7 @@ class DiffViewerApp {
     }
 
     this.stackedHostEl.appendChild(fragment);
+    this.syncCollapseAllButton();
 
     // Relayout visible stacked editors whenever container width changes (window or sidebar resize)
     let resizeRaf = 0;
@@ -505,10 +514,11 @@ class DiffViewerApp {
 
   private createStackedCard(file: ChangedFile, token: number): StackedCardState {
     const isViewed = this.viewedPaths.has(file.displayPath);
+    const isCollapsed = this.collapsedPaths.has(file.displayPath);
     const cardEl = document.createElement('section');
     cardEl.className = 'stacked-card';
     cardEl.dataset.filepath = file.displayPath;
-    if (isViewed) {
+    if (isCollapsed) {
       cardEl.classList.add('collapsed-card');
     }
 
@@ -518,12 +528,12 @@ class DiffViewerApp {
     const leftEl = document.createElement('button');
     leftEl.type = 'button';
     leftEl.className = 'file-header-left';
-    leftEl.title = 'Show or hide this file';
-    leftEl.setAttribute('aria-expanded', String(!isViewed));
+    leftEl.title = 'Collapse or expand this file';
+    leftEl.setAttribute('aria-expanded', String(!isCollapsed));
 
-    const chevron = document.createElement('span');
-    chevron.className = 'file-chevron';
-    chevron.innerHTML = CHEVRON;
+    const foldEl = document.createElement('span');
+    foldEl.className = 'fold-icon';
+    foldEl.innerHTML = FOLD_ICON;
 
     const pathEl = document.createElement('span');
     pathEl.className = 'file-path';
@@ -533,7 +543,7 @@ class DiffViewerApp {
     statsEl.className = 'file-stats';
     renderFileStats(statsEl, file);
 
-    leftEl.append(chevron, pathEl, statsEl);
+    leftEl.append(foldEl, pathEl, statsEl);
 
     const rightEl = document.createElement('div');
     rightEl.className = 'file-header-right';
@@ -548,19 +558,13 @@ class DiffViewerApp {
     viewedText.textContent = 'Viewed';
     viewedLabel.append(viewedCheckbox, viewedText);
 
-    const fullFileBtn = document.createElement('button');
-    fullFileBtn.type = 'button';
-    fullFileBtn.className = 'quiet-btn card-action';
-    fullFileBtn.textContent = this.settings.hideUnchangedRegions ? 'Show full file' : 'Hide unchanged';
-    fullFileBtn.title = 'Show or hide unchanged lines in this file';
-
     const focusBtn = document.createElement('button');
     focusBtn.type = 'button';
     focusBtn.className = 'quiet-btn card-action';
-    focusBtn.textContent = 'Open alone';
-    focusBtn.title = 'Show only this file';
+    focusBtn.textContent = 'Open full file';
+    focusBtn.title = 'Show the whole file in single file mode';
 
-    rightEl.append(fullFileBtn, focusBtn, viewedLabel);
+    rightEl.append(focusBtn, viewedLabel);
     headerEl.append(leftEl, rightEl);
 
     const noticeEl = document.createElement('div');
@@ -591,9 +595,7 @@ class DiffViewerApp {
       mountEl,
       toggleEl: leftEl,
       viewedCheckbox,
-      fullFileBtn,
-      collapsed: isViewed,
-      hideUnchangedOverride: null,
+      collapsed: isCollapsed,
       loadState: 'idle',
       editor: null,
       origModel: null,
@@ -608,40 +610,17 @@ class DiffViewerApp {
     };
 
     leftEl.addEventListener('click', () => {
-      this.setCardCollapsed(state, !state.collapsed, token);
       this.setStackedActiveFile(file, true);
+      this.holdInPlace(state, () => this.setCardCollapsed(state, !state.collapsed, token));
     });
 
     viewedCheckbox.addEventListener('change', () => {
       this.toggleViewed(file.displayPath, viewedCheckbox.checked);
     });
 
-    fullFileBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const currentlyHidden = state.hideUnchangedOverride ?? this.settings.hideUnchangedRegions;
-      state.hideUnchangedOverride = !currentlyHidden;
-      this.cardsWithHideOverride.add(state);
-      this.syncCardFullFileButton(state);
-      if (state.editor) {
-        state.editor.updateOptions({
-          hideUnchangedRegions: {
-            enabled: state.hideUnchangedOverride,
-            contextLineCount: 3,
-            minimumLineCount: 3,
-            revealLineCount: 20,
-          },
-        });
-        state.appliedLayoutVersion = -1;
-        this.scheduleCardHeightSync(state, token);
-      }
-    });
-
     focusBtn.addEventListener('click', (e) => {
       e.stopPropagation();
-      this.settings.viewMode = 'single';
-      this.syncToolbarButtons();
-      void this.saveSettings();
-      void this.activateCurrentViewMode(file);
+      this.setViewMode('single', file);
     });
 
     cardEl.addEventListener('mousedown', () => {
@@ -653,10 +632,24 @@ class DiffViewerApp {
     return state;
   }
 
-  private setCardCollapsed(card: StackedCardState, collapsed: boolean, token: number): void {
+  /** Update a card's collapsed state without loading or laying out its editor. */
+  private markCardCollapsed(card: StackedCardState, collapsed: boolean): void {
     card.collapsed = collapsed;
     card.cardEl.classList.toggle('collapsed-card', collapsed);
     card.toggleEl.setAttribute('aria-expanded', String(!collapsed));
+    if (collapsed) {
+      this.collapsedPaths.add(card.file.displayPath);
+    } else {
+      this.collapsedPaths.delete(card.file.displayPath);
+      // Height changes are ignored while collapsed, so measure again
+      card.appliedLayoutVersion = -1;
+    }
+  }
+
+  private setCardCollapsed(card: StackedCardState, collapsed: boolean, token: number): void {
+    this.markCardCollapsed(card, collapsed);
+    this.syncCollapseAllButton();
+    this.refreshStackedChangeCounter();
     if (!collapsed) {
       if (card.loadState === 'idle') {
         this.enqueueStackedCardLoad(card, token, true);
@@ -665,6 +658,58 @@ class DiffViewerApp {
         this.scheduleCardHeightSync(card, token);
       }
     }
+  }
+
+  private hasOpenCard(): boolean {
+    return this.filteredFiles.some((f) => !this.collapsedPaths.has(f.displayPath));
+  }
+
+  /** Collapse every listed file, or expand them all once none is open. */
+  private toggleAllCollapsed(): void {
+    if (this.settings.viewMode !== 'stacked' || this.filteredFiles.length === 0) return;
+    const collapsed = this.hasOpenCard();
+    const active = this.activeFile && this.stackedCards.get(this.activeFile.displayPath);
+    const markAll = () => {
+      for (const file of this.filteredFiles) {
+        const card = this.stackedCards.get(file.displayPath);
+        if (card) this.markCardCollapsed(card, collapsed);
+      }
+    };
+    if (active && !active.cardEl.classList.contains('hidden')) {
+      this.holdInPlace(active, markAll);
+    } else {
+      markAll();
+    }
+    this.syncCollapseAllButton();
+    this.refreshStackedChangeCounter();
+
+    if (!collapsed) {
+      // Observing again reports each card's new position, so only files still near the viewport load. Without
+      // this, a card that stays in view gets no event and never loads.
+      for (const card of this.visibleCards) {
+        this.stackedObserver?.unobserve(card.cardEl);
+        this.stackedObserver?.observe(card.cardEl);
+      }
+    }
+  }
+
+  private syncCollapseAllButton(): void {
+    const allCollapsed = this.filteredFiles.length > 0 && !this.hasOpenCard();
+    this.btnCollapseAll.classList.toggle('all-collapsed', allCollapsed);
+    this.btnCollapseAll.disabled = this.filteredFiles.length === 0;
+    const label = allCollapsed ? 'Expand all' : 'Collapse all';
+    this.collapseAllLabelEl.textContent = label;
+    // Narrow windows show only the icon
+    this.btnCollapseAll.setAttribute('aria-label', label);
+    this.btnCollapseAll.title = `${label} files (C)`;
+  }
+
+  /** Change card heights while the given active card's header stays where it is on screen. */
+  private holdInPlace(card: StackedCardState, change: () => void): void {
+    const offset = Math.max(0, card.cardEl.offsetTop - this.stackedHostEl.scrollTop);
+    change();
+    this.pinnedScrollTop = () => card.cardEl.offsetTop - offset;
+    this.scrollToPinned('instant');
   }
 
   private enqueueStackedCardLoad(card: StackedCardState, token: number, prioritize = false): void {
@@ -774,16 +819,11 @@ class DiffViewerApp {
       automaticLayout: false,
       diffAlgorithm: 'advanced',
       ...this.buildSharedEditorOptions(),
-      hideUnchangedRegions: {
-        enabled: card.hideUnchangedOverride ?? this.settings.hideUnchangedRegions,
-        contextLineCount: 3,
-        minimumLineCount: 3,
-        revealLineCount: 20,
-      },
       experimental: {
         showMoves: this.settings.showMoves,
       },
       ...this.editorLook(),
+      hideUnchangedRegions: { enabled: true, contextLineCount: 3, minimumLineCount: 3, revealLineCount: 20 },
       minimap: { enabled: false },
       stickyScroll: { enabled: false },
       renderOverviewRuler: false,
@@ -858,17 +898,7 @@ class DiffViewerApp {
     let forceLayout = false;
     if (card.appliedOptionsVersion !== this.optionsVersion) {
       card.appliedOptionsVersion = this.optionsVersion;
-      this.syncCardFullFileButton(card);
-      const opts = this.buildSharedEditorOptions();
-      if (card.hideUnchangedOverride !== null) {
-        opts.hideUnchangedRegions = {
-          enabled: card.hideUnchangedOverride,
-          contextLineCount: 3,
-          minimumLineCount: 3,
-          revealLineCount: 20,
-        };
-      }
-      card.editor.updateOptions(opts);
+      card.editor.updateOptions(this.buildSharedEditorOptions());
       forceLayout = true;
     }
     if (forceLayout || card.appliedLayoutVersion !== this.layoutVersion) {
@@ -950,7 +980,6 @@ class DiffViewerApp {
     this.stackedCardResizeObserver = null;
     this.pinnedScrollTop = null;
     this.visibleCards.clear();
-    this.cardsWithHideOverride.clear();
 
     for (const card of this.stackedCards.values()) {
       if (card.heightSyncRaf) {
@@ -1027,7 +1056,8 @@ class DiffViewerApp {
     const files = this.filteredFiles;
     if (this.settings.viewMode !== 'stacked' || files.length === 0) return;
 
-    const threshold = this.stackedHostEl.getBoundingClientRect().top + 48;
+    // Less than the height of a collapsed file, or the first of them would count as scrolled past
+    const threshold = this.stackedHostEl.getBoundingClientRect().top + 20;
 
     // Cards in `filteredFiles` are visible and strictly ordered top-to-bottom, so binary search finds
     // the first card whose bottom extends past `threshold` in O(log N) layout reads.
@@ -1067,29 +1097,16 @@ class DiffViewerApp {
     monaco.editor.setTheme(this.monacoThemeName());
   }
 
-  private syncCardFullFileButton(card: StackedCardState): void {
-    const hidden = card.hideUnchangedOverride ?? this.settings.hideUnchangedRegions;
-    card.fullFileBtn.textContent = hidden ? 'Show full file' : 'Hide unchanged';
-  }
-
   private updateEditorOptions(): void {
     const sharedOpts = this.buildSharedEditorOptions();
     this.diffEditor?.updateOptions(sharedOpts);
 
-    // Clear per-card overrides in O(overrides) and bump generation counters so off-screen cards
-    // pick up the new options lazily in O(1) when they re-enter the viewport.
-    for (const card of this.cardsWithHideOverride) {
-      card.hideUnchangedOverride = null;
-      this.syncCardFullFileButton(card);
-    }
-    this.cardsWithHideOverride.clear();
-
+    // Bump generation counters so off-screen cards pick up the new options lazily when they re-enter the viewport
     this.optionsVersion++;
     this.layoutVersion++;
 
     let needsVisibleRelayout = false;
     for (const card of this.visibleCards) {
-      this.syncCardFullFileButton(card);
       if (card.editor && !card.collapsed && !card.cardEl.classList.contains('hidden')) {
         card.appliedOptionsVersion = this.optionsVersion;
         card.editor.updateOptions(sharedOpts);
@@ -1106,14 +1123,37 @@ class DiffViewerApp {
     const pressed: [HTMLButtonElement, boolean][] = [
       [this.btnSplit, this.settings.renderSideBySide],
       [this.btnInline, !this.settings.renderSideBySide],
-      [this.btnFullFile, this.settings.hideUnchangedRegions],
-      [this.btnViewMode, this.settings.viewMode === 'single'],
+      [this.btnStacked, this.settings.viewMode === 'stacked'],
+      [this.btnSingle, this.settings.viewMode === 'single'],
       [this.btnWordWrap, this.settings.wordWrap],
       [this.btnWhitespace, this.settings.ignoreTrimWhitespace],
-      [this.btnToggleSidebar, !this.sidebarEl.classList.contains('collapsed')],
       [this.btnTheme, this.settings.theme === 'vs'],
     ];
     for (const [button, on] of pressed) button.setAttribute('aria-pressed', String(on));
+
+    const sidebarOpen = this.isSidebarOpen();
+    this.btnToggleSidebar.setAttribute('aria-expanded', String(sidebarOpen));
+    this.btnToggleSidebar.title = `${sidebarOpen ? 'Hide' : 'Show'} file list (${IS_MAC ? '\u2318B' : 'Ctrl+B'})`;
+  }
+
+  private isSidebarOpen(): boolean {
+    return !this.sidebarEl.classList.contains('collapsed');
+  }
+
+  private setSidebarOpen(open: boolean): void {
+    if (open === this.isSidebarOpen()) return;
+    // Hiding the focused element would drop keyboard focus to the page
+    const hadFocus = this.sidebarEl.contains(document.activeElement);
+    this.sidebarEl.classList.toggle('collapsed', !open);
+    if (!open && hadFocus) this.btnToggleSidebar.focus();
+    this.syncToolbarButtons();
+    this.diffEditor?.layout();
+    this.scheduleVisibleRelayout();
+    // Narrow windows open and close the list all the time, which says nothing about wide ones
+    if (window.innerWidth > NARROW_WIDTH) {
+      this.settings.sidebarOpen = open;
+      void this.saveSettings();
+    }
   }
 
   private setMenuOpen(open: boolean): void {
@@ -1147,6 +1187,7 @@ class DiffViewerApp {
       for (const [path, card] of this.stackedCards) {
         card.cardEl.classList.toggle('hidden', !visible.has(path));
       }
+      this.syncCollapseAllButton();
       this.scheduleVisibleRelayout();
     }
 
@@ -1312,7 +1353,8 @@ class DiffViewerApp {
     if (card?.editor && this.cardNeedsUpdate(card)) {
       this.flushCardPendingUpdates(card);
     }
-    const changes = card?.editor?.getLineChanges() ?? [];
+    // A collapsed file has nothing to scroll to, so move on to the next one
+    const changes = (!card?.collapsed && card?.editor?.getLineChanges()) || [];
 
     if (changes.length === 0) {
       this.goToAdjacentFile(direction === 'next' ? 1 : -1);
@@ -1362,8 +1404,16 @@ class DiffViewerApp {
   }
 
   private updateChangeCounter(): void {
-    this.changeCounterEl.textContent =
-      this.totalChanges === 0 ? 'No changes' : `Change ${this.currentChangeIndex + 1} of ${this.totalChanges}`;
+    const collapsed =
+      this.settings.viewMode === 'stacked' &&
+      !!this.activeFile &&
+      this.collapsedPaths.has(this.activeFile.displayPath);
+    if (collapsed) {
+      this.changeCounterEl.textContent = 'File collapsed';
+    } else {
+      this.changeCounterEl.textContent =
+        this.totalChanges === 0 ? 'No changes' : `Change ${this.currentChangeIndex + 1} of ${this.totalChanges}`;
+    }
     const noFiles = this.filteredFiles.length === 0;
     this.btnPrevChange.disabled = this.settings.viewMode === 'single' ? this.totalChanges === 0 : noFiles;
     this.btnNextChange.disabled = this.settings.viewMode === 'single' ? this.totalChanges === 0 : noFiles;
@@ -1389,7 +1439,12 @@ class DiffViewerApp {
     const card = this.stackedCards.get(filePath);
     if (card) {
       card.viewedCheckbox.checked = checked;
-      this.setCardCollapsed(card, checked, this.stackedSessionToken);
+      this.setStackedActiveFile(card.file, true);
+      this.holdInPlace(card, () => this.setCardCollapsed(card, checked, this.stackedSessionToken));
+    } else if (checked) {
+      this.collapsedPaths.add(filePath);
+    } else {
+      this.collapsedPaths.delete(filePath);
     }
     this.saveViewedState();
     this.updateSidebarViewedItem(filePath, checked);
@@ -1455,12 +1510,8 @@ class DiffViewerApp {
       }
     });
 
-    this.btnToggleSidebar.addEventListener('click', () => {
-      this.sidebarEl.classList.toggle('collapsed');
-      this.syncToolbarButtons();
-      this.diffEditor?.layout();
-      this.scheduleVisibleRelayout();
-    });
+    this.btnToggleSidebar.addEventListener('click', () => this.setSidebarOpen(!this.isSidebarOpen()));
+    this.btnCollapseAll.addEventListener('click', () => this.toggleAllCollapsed());
 
     this.btnViewMenu.addEventListener('click', () => this.setMenuOpen(this.menuEl.classList.contains('hidden')));
     window.addEventListener(
@@ -1474,19 +1525,8 @@ class DiffViewerApp {
     this.btnPrevChange.addEventListener('click', () => this.goToChange('previous'));
     this.btnNextChange.addEventListener('click', () => this.goToChange('next'));
 
-    this.btnViewMode.addEventListener('click', () => {
-      this.settings.viewMode = this.settings.viewMode === 'stacked' ? 'single' : 'stacked';
-      this.syncToolbarButtons();
-      void this.saveSettings();
-      void this.activateCurrentViewMode();
-    });
-
-    this.btnFullFile.addEventListener('click', () => {
-      this.settings.hideUnchangedRegions = !this.settings.hideUnchangedRegions;
-      this.syncToolbarButtons();
-      this.updateEditorOptions();
-      void this.saveSettings();
-    });
+    this.btnStacked.addEventListener('click', () => this.setViewMode('stacked'));
+    this.btnSingle.addEventListener('click', () => this.setViewMode('single'));
 
     this.btnSplit.addEventListener('click', () => this.setSideBySide(true));
     this.btnInline.addEventListener('click', () => this.setSideBySide(false));
@@ -1545,11 +1585,18 @@ class DiffViewerApp {
       this.stackedHostEl.addEventListener(type, unpinActiveFile, { capture: true, passive: true });
     }
 
-    // Capture phase, so F7 reaches us before a focused Monaco editor opens its accessible diff viewer
+    // Capture phase, so these reach us from the filter box and before a focused Monaco editor handles them
     window.addEventListener(
       'keydown',
       (e) => {
         if (SCROLL_KEYS.has(e.key)) unpinActiveFile();
+        const onlyMod = e.metaKey === IS_MAC && e.ctrlKey === !IS_MAC && !e.altKey && !e.shiftKey;
+        if (e.key.toLowerCase() === 'b' && onlyMod) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!e.repeat) this.setSidebarOpen(!this.isSidebarOpen());
+          return;
+        }
         if (e.key !== 'F7') return;
         e.preventDefault();
         e.stopPropagation();
@@ -1572,8 +1619,7 @@ class DiffViewerApp {
         this.btnViewMenu.focus();
       } else if (e.key === '/' && !e.metaKey && !e.ctrlKey) {
         e.preventDefault();
-        this.sidebarEl.classList.remove('collapsed');
-        this.syncToolbarButtons();
+        this.setSidebarOpen(true);
         this.fileFilterEl.focus();
         this.fileFilterEl.select();
       } else if (e.key === '[') {
@@ -1581,11 +1627,11 @@ class DiffViewerApp {
       } else if (e.key === ']') {
         this.goToAdjacentFile(1);
       } else if (e.key === 't' && !e.metaKey && !e.ctrlKey) {
-        this.btnViewMode.click();
+        this.setViewMode(this.settings.viewMode === 'stacked' ? 'single' : 'stacked');
       } else if (e.key === 'b' && !e.metaKey && !e.ctrlKey) {
-        this.btnToggleSidebar.click();
-      } else if (e.key === 'u' && !e.metaKey && !e.ctrlKey) {
-        this.btnFullFile.click();
+        this.setSidebarOpen(!this.isSidebarOpen());
+      } else if (e.key === 'c' && !e.metaKey && !e.ctrlKey) {
+        this.toggleAllCollapsed();
       } else if (e.key === 's' && !e.metaKey && !e.ctrlKey) {
         this.setSideBySide(!this.settings.renderSideBySide);
       } else if (e.key === 'w' && !e.metaKey && !e.ctrlKey) {

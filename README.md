@@ -11,8 +11,10 @@ Diffman loads **only** Monaco's standalone `DiffEditor` (using VS Code's `advanc
 
 ## Features
 - **VS Code's `advanced` diff algorithm** — accurate word/phrase intraline highlights across multi-line edits and rewritten prose, plus moved-block detection and syntax highlighting for 75+ languages.
-- **Stacked & Single File views (`T`)** — scroll continuously through all changed files in a PR (auto-sized Monaco editors, lazy-loaded as you scroll, sticky file headers, Viewed collapse), or focus a single file.
-- **Collapsible unchanged regions + full-file expansion (`U`)** — shows changed regions by default with VS Code's clickable `N hidden lines` bars so you can expand any section on demand, or show the full file globally or per file.
+- **Two view modes (`T`)** — switch from the top bar:
+  - **Stacked** — scroll through all changed files with unchanged lines hidden behind VS Code's clickable `N hidden lines` bars. Collapse any file with the minus button beside it, or all of them at once (`C`).
+  - **Single file** — one whole file at a time, with nothing hidden.
+- **Hideable file list (`Cmd+B` / `Ctrl+B`)** — or use the button at the left of the top bar.
 - **Zero access tokens** — works on both public and private repos using your existing logged-in GitHub browser session (read-only, no PATs, no OAuth apps, no third-party servers).
 - **Works across GitHub diff pages** — Pull Requests (`/pull/N`, `/pull/N/files`, `/pull/N/changes`, `/pull/N/commits/<sha>`), Commits (`/commit/<sha>`), and Comparisons (`/compare/a...b`).
 
@@ -44,11 +46,11 @@ Open any GitHub Pull Request, Commit, or Compare page and do any of the followin
 | `F7` / `Shift+F7` | Jump to next / previous change |
 | `[` / `]` | Jump to previous / next file |
 | `/` | Filter files in sidebar |
-| `T` | Toggle **One file at a time** / all files stacked |
-| `U` | Toggle **Hide unchanged lines** (VS Code hidden-line bars) / full files |
+| `T` | Switch between **Stacked** and **Single file** |
+| `C` | Collapse / expand all files (Stacked) |
 | `S` | Toggle **Split** / **Inline** diff |
 | `W` | Toggle word wrap |
-| `B` | Toggle file sidebar |
+| `Cmd+B` / `Ctrl+B` | Hide / show the file list (`B` alone works too) |
 | `V` | Mark active file as Viewed |
 
 ## Privacy & Security

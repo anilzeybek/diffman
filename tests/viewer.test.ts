@@ -8,7 +8,7 @@ const CARD_HEIGHT = 200;
 const HOST_HEIGHT = 500;
 
 /** Editors in creation order, to check which ones are still open. */
-const editors = vi.hoisted(() => [] as { disposed: boolean }[]);
+const editors = vi.hoisted(() => [] as { disposed: boolean; hidesUnchanged: boolean }[]);
 
 vi.mock('../src/viewer/monacoSetup', () => {
   const disposable = { dispose() {} };
@@ -29,11 +29,11 @@ vi.mock('../src/viewer/monacoSetup', () => {
       editor: {
         setTheme() {},
         createModel: () => disposable,
-        createDiffEditor: () => {
+        createDiffEditor: (_el: unknown, options: { hideUnchangedRegions: { enabled: boolean } }) => {
           const original = codeEditor();
           const modified = codeEditor();
           const onDiff: (() => void)[] = [];
-          const state = { disposed: false };
+          const state = { disposed: false, hidesUnchanged: options.hideUnchangedRegions.enabled };
           editors.push(state);
           return {
             dispose: () => (state.disposed = true),
@@ -137,6 +137,7 @@ async function openViewer(fileCount: number, holdFiles = false, startFile?: stri
       observe(target: Element) {
         queueMicrotask(() => this.callback([{ isIntersecting: true, target }]));
       }
+      unobserve() {}
       disconnect() {}
     }
   );
@@ -150,6 +151,9 @@ async function openViewer(fileCount: number, holdFiles = false, startFile?: stri
       disconnect() {}
     }
   );
+
+  // A viewer opened earlier in this test would still answer shortcuts
+  detachListeners();
 
   // Only the markup: the page's own stylesheet and script tags would try to load from disk
   document.body.innerHTML = viewerHtml.slice(viewerHtml.indexOf('<div id="app">'), viewerHtml.indexOf('<script'));
@@ -165,6 +169,9 @@ async function openViewer(fileCount: number, holdFiles = false, startFile?: stri
 
 // The app adds listeners to `window` and never removes them, so detach them between tests
 let listeners: Parameters<typeof window.removeEventListener>[];
+function detachListeners(): void {
+  for (const args of listeners.splice(0)) window.removeEventListener(...args);
+}
 beforeEach(() => {
   localStorage.clear();
   cardHeights = {};
@@ -178,7 +185,7 @@ beforeEach(() => {
   }) as typeof window.addEventListener);
 });
 afterEach(() => {
-  for (const args of listeners) window.removeEventListener(...args);
+  detachListeners();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -227,7 +234,7 @@ describe('F7 in stacked view', () => {
 describe('single-key shortcuts', () => {
   it('work after clicking a Viewed checkbox, but not while typing in the filter', async () => {
     await openViewer(2);
-    const layout = () => document.querySelector('.segmented [aria-pressed="true"]')!.textContent;
+    const layout = () => document.querySelector('[aria-label="Diff layout"] [aria-pressed="true"]')!.textContent;
     expect(layout()).toBe('Split');
     press('s', document.querySelector('.stacked-card .viewed-label input')!);
     expect(layout()).toBe('Inline');
@@ -240,7 +247,8 @@ describe('switching to one file', () => {
   // Monaco's shared hover helpers belong to the last editor created, and throw once it is disposed
   it.each([
     ['T', () => press('t')],
-    ['Open alone', () => document.querySelector<HTMLElement>('.card-action:nth-child(2)')!.click()],
+    ['top bar', () => document.getElementById('btn-single')!.click()],
+    ['Open full file', () => document.querySelector<HTMLElement>('.card-action')!.click()],
   ])('leaves the last created editor open (%s)', async (_name, switchView) => {
     await openViewer(3);
     switchView();
@@ -323,5 +331,146 @@ describe('scroll position while files load', () => {
     host().scrollTo({ top: 100 });
     resizeCard(7, 1500);
     expect(cardTop(0)).toBe(-100);
+  });
+});
+
+describe('view modes', () => {
+  it('hides unchanged lines when stacked, and nothing in a single file', async () => {
+    // Left over from versions that had a separate setting for this
+    localStorage.setItem('gh_vscode_diff_settings_v2', JSON.stringify({ hideUnchangedRegions: false }));
+    await openViewer(2);
+    expect(editors.map((e) => e.hidesUnchanged)).toEqual([true, true]);
+    document.getElementById('btn-single')!.click();
+    expect(editors.at(-1)!.hidesUnchanged).toBe(false);
+    expect(document.getElementById('btn-single')!.getAttribute('aria-pressed')).toBe('true');
+    expect(document.getElementById('btn-collapse-all')!.classList.contains('hidden')).toBe(true);
+  });
+});
+
+describe('collapsing files', () => {
+  const collapsed = () =>
+    [...document.querySelectorAll<HTMLElement>('.stacked-card.collapsed-card')].map((c) => c.dataset.filepath);
+  const all = () => document.getElementById('btn-collapse-all')!;
+
+  it('collapses one file with its own button, without marking it viewed', async () => {
+    await openViewer(3);
+    document.querySelectorAll<HTMLElement>('.stacked-card .file-header-left')[1].click();
+    expect(collapsed()).toEqual(['f1']);
+    expect(document.querySelectorAll('.file-item.viewed')).toHaveLength(0);
+  });
+
+  it('collapses the rest, then expands all, and says which comes next', async () => {
+    await openViewer(3);
+    document.querySelector<HTMLElement>('.stacked-card .file-header-left')!.click();
+    expect(all().textContent).toContain('Collapse all');
+    all().click();
+    expect(collapsed()).toEqual(['f0', 'f1', 'f2']);
+    expect(all().textContent).toContain('Expand all');
+    all().click();
+    expect(collapsed()).toEqual([]);
+  });
+
+  it('only affects the files that match the filter', async () => {
+    await openViewer(3);
+    const filter = document.getElementById('file-filter') as HTMLInputElement;
+    filter.value = 'f2';
+    filter.dispatchEvent(new Event('input'));
+    press('c');
+    expect(collapsed()).toEqual(['f2']);
+    expect(all().textContent).toContain('Expand all');
+    filter.value = '';
+    filter.dispatchEvent(new Event('input'));
+    expect(all().textContent).toContain('Collapse all');
+  });
+
+  it('keeps the first file active when every file is collapsed', async () => {
+    await openViewer(20);
+    press('c');
+    cardHeights = Object.fromEntries(Array.from({ length: 20 }, (_, i) => [i, 45]));
+    host().dispatchEvent(new Event('wheel', { bubbles: true }));
+    host().scrollTo({ top: 0 });
+    await tick(30);
+    expect(document.querySelector<HTMLElement>('.file-item.active')!.dataset.filepath).toBe('f0');
+  });
+
+  it('says so in the change counter, and F7 moves on to the next file', async () => {
+    await openViewer(3);
+    const counter = () => document.getElementById('change-counter')!.textContent;
+    document.querySelector<HTMLElement>('.stacked-card .file-header-left')!.click();
+    expect(counter()).toBe('File collapsed');
+    press('F7');
+    await tick(30);
+    expect(position()).toBe('f1 1 / 3');
+    expect(collapsed()).toEqual(['f0']);
+  });
+
+  it('is remembered across a trip to single file mode', async () => {
+    await openViewer(3);
+    press('c');
+    press('t');
+    await tick(10);
+    press('t');
+    await tick(10);
+    expect(collapsed()).toEqual(['f0', 'f1', 'f2']);
+  });
+
+  it('loads files that were collapsed before they loaded once expanded', async () => {
+    localStorage.setItem('gh_vscode_diff_viewed:https://github.com/o/r/pull/1', JSON.stringify(['f0', 'f1', 'f2']));
+    await openViewer(3, true);
+    expect(collapsed()).toHaveLength(3);
+    releaseFiles();
+    press('c');
+    await vi.waitFor(() => expect(pendingCards()).toBe(0));
+  });
+});
+
+describe('file list', () => {
+  const isOpen = () => !document.getElementById('sidebar')!.classList.contains('collapsed');
+  // happy-dom does not report a Mac, so the shortcut is Ctrl+B here
+  const mod: KeyboardEventInit = /mac/i.test(navigator.platform) ? { metaKey: true } : { ctrlKey: true };
+
+  it('hides and returns with its button and with Cmd/Ctrl+B, also while filtering', async () => {
+    await openViewer(2);
+    const button = document.getElementById('toggle-sidebar')!;
+    button.click();
+    expect(isOpen()).toBe(false);
+    expect(button.getAttribute('aria-expanded')).toBe('false');
+    press('b', document.body, mod);
+    expect(isOpen()).toBe(true);
+    press('b', document.body, { metaKey: true, ctrlKey: true });
+    expect(isOpen()).toBe(true);
+
+    const filter = document.getElementById('file-filter')!;
+    filter.focus();
+    press('b', filter, mod);
+    expect(isOpen()).toBe(false);
+    expect(document.activeElement).toBe(button);
+  });
+
+  it('also answers to B alone, but not while typing', async () => {
+    await openViewer(1);
+    press('b', document.getElementById('file-filter')!);
+    expect(isOpen()).toBe(true);
+    press('b');
+    expect(isOpen()).toBe(false);
+  });
+
+  it('starts hidden in a narrow window, without changing what wide windows do', async () => {
+    vi.stubGlobal('innerWidth', 700);
+    await openViewer(1);
+    expect(isOpen()).toBe(false);
+    press('b', document.body, mod);
+    expect(isOpen()).toBe(true);
+    press('b', document.body, mod);
+    vi.stubGlobal('innerWidth', 1280);
+    await openViewer(1);
+    expect(isOpen()).toBe(true);
+  });
+
+  it('stays hidden the next time the viewer opens', async () => {
+    await openViewer(1);
+    press('b', document.body, mod);
+    await openViewer(1);
+    expect(isOpen()).toBe(false);
   });
 });

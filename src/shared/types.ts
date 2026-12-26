@@ -75,13 +75,14 @@ export interface FileContents {
   error?: string;
 }
 
+/** Stacked shows every file with unchanged lines hidden; single shows one whole file. */
 export type ViewMode = 'stacked' | 'single';
 
 export interface ViewerSettings {
   theme: 'vs-dark' | 'vs';
   viewMode: ViewMode;
   renderSideBySide: boolean;
-  hideUnchangedRegions: boolean;
+  sidebarOpen: boolean;
   ignoreTrimWhitespace: boolean;
   wordWrap: boolean;
   showMoves: boolean;
@@ -93,7 +94,7 @@ export const DEFAULT_SETTINGS: ViewerSettings = {
   theme: 'vs-dark',
   viewMode: 'stacked',
   renderSideBySide: true,
-  hideUnchangedRegions: true,
+  sidebarOpen: true,
   ignoreTrimWhitespace: false,
   wordWrap: true,
   showMoves: true,

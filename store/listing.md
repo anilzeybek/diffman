@@ -20,8 +20,8 @@ Open any GitHub pull request, commit or comparison in a full diff editor with on
 GitHub shows a few lines around each change. Diffman loads the whole file on both sides, so you can expand the hidden lines and read a change in context. It uses Monaco, the open source editor that powers VS Code, with word-level highlighting, moved-block detection and syntax highlighting.
 
 WHAT YOU CAN DO
-• Scroll through every changed file in one page, or focus on one file at a time
-• Expand unchanged regions, or show the full file
+• Scroll through every changed file with unchanged lines hidden, or read one whole file at a time
+• Expand hidden lines where you need them, and collapse files you are done with
 • Switch between split and inline diffs
 • Filter files, mark them as viewed, and jump between changes from the keyboard
 • Use a dark or light theme

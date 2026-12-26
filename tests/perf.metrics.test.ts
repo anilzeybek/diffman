@@ -161,6 +161,7 @@ describe('performance metrics', () => {
           // Simulate all 80 cards initially becoming visible as user scrolls through them
           queueMicrotask(() => this.entry.cb([{ isIntersecting: true, target }]));
         }
+        unobserve() {}
         disconnect() {}
       }
     );
